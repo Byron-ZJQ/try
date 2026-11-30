@@ -1,0 +1,2 @@
+gpu-metrics-sim: host=node-a.example.local gpus=2 model=NVIDIA A100-SXM4-80GB driver=550.90.07 nvlink_links=4
+gpu-metrics-sim: serving 0.0.0.0:19101/metrics (http)

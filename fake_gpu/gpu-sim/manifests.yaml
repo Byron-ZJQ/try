@@ -1,0 +1,335 @@
+# Route 3: driver-free simulated GPU / NVLink metrics for a GPU-less Kubernetes node.
+#
+# Apply order:
+#   1) kubectl apply -f manifests.yaml            (namespace + workloads; ConfigMap missing until step 2)
+#   2) kubectl -n gpu-sim create configmap gpu-sim-script --from-file=gpu_metrics_sim.py=gpu_metrics_sim.py
+#      (create the ConfigMap BEFORE the pods start; or re-roll the DaemonSet afterwards)
+#   3) make the ServiceMonitor / PrometheusRule visible to your kube-prometheus-stack (see README.md)
+#
+# The script is served from a ConfigMap so you can tweak metric names / labels without rebuilding an image.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gpu-sim
+  labels:
+    app.kubernetes.io/name: gpu-metrics-sim
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gpu-metrics-sim
+  namespace: gpu-sim
+  labels:
+    app.kubernetes.io/name: gpu-metrics-sim
+    app.kubernetes.io/component: metrics-exporter
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gpu-metrics-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gpu-metrics-sim
+        app.kubernetes.io/component: metrics-exporter
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9101"
+        prometheus.io/path: "/metrics"
+    spec:
+      # Tolerate everything so the exporter also lands on control-plane / GPU-less nodes.
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: gpu-metrics-sim
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          # python:3.12-slim has ENTRYPOINT ["python3"], so we override command with the
+          # interpreter and pass the script as args (args alone would be appended to the
+          # entrypoint and produce "python3 python3 /app/...").
+          command:
+            - python3
+          args:
+            - /app/gpu_metrics_sim.py
+          ports:
+            - name: metrics
+              containerPort: 9101
+              protocol: TCP
+          env:
+            # The node name becomes the Hostname label, exactly like dcgm-exporter -k.
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            # ---- simulated hardware shape: edit freely, no image rebuild needed ----
+            - name: GPU_COUNT          # integer, or "auto" = heterogeneous 2..8 per node
+              value: "4"
+            - name: MODEL_NAME
+              value: "NVIDIA A100-SXM4-80GB"
+            - name: DRIVER_VERSION
+              value: "550.90.07"
+            - name: DCGM_VERSION
+              value: "3.3.9"
+            - name: MODEL_SM_CLOCK_MAX
+              value: "1410"
+            - name: MODEL_MEM_CLOCK_MAX
+              value: "1593"
+            - name: MODEL_FB_TOTAL_MIB
+              value: "81920"
+            - name: MODEL_BAR1_TOTAL_MIB
+              value: "65536"
+            - name: MODEL_POWER_LIMIT_W
+              value: "400"
+            - name: MODEL_THERMAL_LIMIT_C   # above this the fake GPU starts throttling clocks
+              value: "85"
+            - name: NVLINK_LINKS       # 0 disables all NVLink series (PCIe-only fake GPUs)
+              value: "12"
+            - name: NVLINK_GBPS_PER_LINK
+              value: "600"
+            # ---- simulation behaviour ----
+            - name: INTERVAL           # seconds between state updates (smoother rate() curves)
+              value: "10"
+            - name: SIM_EVENTS         # inject XID / ECC / row-remap / NVLink error events
+              value: "true"
+            - name: XID_PROB
+              value: "0.004"
+            - name: NVLINK_ERR_PROB
+              value: "0.01"
+            - name: FAKE_CONSUMER_POD_PREFIX
+              value: "gpu-workload"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 48Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: script
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: gpu-sim-script
+            defaultMode: 0444
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gpu-metrics-sim
+  namespace: gpu-sim
+  labels:
+    app.kubernetes.io/name: gpu-metrics-sim
+    app.kubernetes.io/component: metrics-exporter
+spec:
+  # Headless on purpose: Prometheus then scrapes every pod (every node) instead of
+  # being load-balanced onto one pod, which is what makes per-node series appear.
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: gpu-metrics-sim
+  ports:
+    - name: metrics
+      port: 9101
+      targetPort: metrics
+      protocol: TCP
+---
+# Needs kube-prometheus-stack installed (prometheus-operator CRDs).
+# Default chart selectors only pick objects labelled release=<helm-release-name>;
+# either add that label (README.md, step 3) or relax the selectors.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: gpu-metrics-sim
+  namespace: gpu-sim
+  labels:
+    app.kubernetes.io/name: gpu-metrics-sim
+    # release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames:
+      - gpu-sim
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gpu-metrics-sim
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 15s
+      # Keep the exporter's own Hostname/gpu/modelName labels instead of letting
+      # relabelled Prometheus labels win on name collisions.
+      honorLabels: true
+      relabelings:
+        - action: labelmap
+          regex: __meta_kubernetes_service_label_app_kubernetes_io_name
+          targetLabel: stack
+        - targetLabel: job
+          replacement: gpu-metrics-sim
+---
+# Optional: rehearse GPU alerting (XID / ECC / row remap / NVLink) on fake data.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: gpu-metrics-sim
+  namespace: gpu-sim
+  labels:
+    app.kubernetes.io/name: gpu-metrics-sim
+    # release: kube-prometheus-stack
+spec:
+  groups:
+    - name: gpu-sim.gpu.health
+      rules:
+        - alert: GpuExporterAbsent
+          expr: absent(DCGM_FI_DEV_GPU_UTIL)
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "No GPU metrics at all (simulated exporter down or not scraped yet)"
+            description: "DCGM_FI_DEV_GPU_UTIL has been absent for 10m."
+        - alert: GpuTemperatureHigh
+          expr: DCGM_FI_DEV_GPU_TEMP > 85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "GPU too hot on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "Temperature is {{ $value | printf \"%.1f\" }} C (> 85 C for 5m)."
+        - alert: GpuTemperatureCritical
+          expr: DCGM_FI_DEV_GPU_TEMP > 92
+          for: 3m
+          labels:
+            severity: critical
+          annotations:
+            summary: "GPU thermal throttle imminent on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "Temperature is {{ $value | printf \"%.1f\" }} C."
+        - alert: GpuPowerOverLimit
+          expr: DCGM_FI_DEV_POWER_USAGE > DCGM_FI_DEV_POWER_LIMIT
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "GPU above power limit on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "Draw {{ $value | printf \"%.1f\" }} W exceeds the reported power limit."
+        - alert: GpuClockThrottled
+          expr: DCGM_FI_DEV_SM_CLOCK < 1200
+          for: 10m
+          labels:
+            severity: info
+          annotations:
+            summary: "SM clock low on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "SM clock is {{ $value | printf \"%.0f\" }} MHz. Adjust the 1200 threshold to your fake MODEL_SM_CLOCK_MAX."
+        - alert: GpuMemoryNearFull
+          expr: DCGM_FI_DEV_FB_USED / DCGM_FI_DEV_FB_TOTAL > 0.95
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "GPU memory almost full on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "Used/framebuffer ratio is {{ $value | printf \"%.3f\" }}."
+        - alert: GpuXidErrorPresent
+          expr: DCGM_FI_DEV_XID_ERRORS > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "XID {{ $value | printf \"%.0f\" }} on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "A GPU XID error is being reported. See https://docs.nvidia.com/deploy/xid-errors/ for the code meaning."
+        - alert: GpuUncorrectableEccDetected
+          expr: increase(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[15m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "New uncorrectable ECC error on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "DBE volatile count grew by {{ $value | printf \"%.0f\" }} in 15m."
+        - alert: GpuRowRemapPending
+          expr: DCGM_FI_DEV_ROW_REMAP_PENDING == 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Row remap pending on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "A row remap has been pending for 15m (usually needs a GPU reset / drain)."
+        - alert: GpuRowRemapFailure
+          expr: DCGM_FI_DEV_ROW_REMAP_FAILURE == 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Row remap FAILED on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "RMA candidate: the row could not be remapped."
+    - name: gpu-sim.nvlink
+      rules:
+        - alert: NvLinkCrcErrorsDetected
+          expr: increase(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL[10m]) > 10
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "NVLink CRC flit errors on {{ $labels.Hostname }} gpu {{ $labels.gpu }} link {{ $labels.link }}"
+            description: "{{ $value | printf \"%.0f\" }} new CRC flit errors in 10m."
+        - alert: NvLinkRecoveryDetected
+          expr: increase(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL[10m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "NVLink link recovery on {{ $labels.Hostname }} gpu {{ $labels.gpu }} link {{ $labels.link }}"
+            description: "NVLink went through a recovery event - check cabling / NVSwitch / topology."
+        - alert: NvLinkFailedRecovery
+          expr: increase(DCGM_FI_DEV_NVLINK_FAILED_RECOVERY_ERROR_COUNT_TOTAL[10m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "NVLink recovery FAILED on {{ $labels.Hostname }} gpu {{ $labels.gpu }} link {{ $labels.link }}"
+            description: "Failed NVLink recovery typically means degraded bandwidth or a dead link."
+        - alert: NvLinkTrafficDroppedToZero
+          expr: |
+            sum by (Hostname, gpu) (rate(DCGM_FI_DEV_NVLINK_COUNT_TX_BYTES[5m])
+              + rate(DCGM_FI_DEV_NVLINK_COUNT_RX_BYTES[5m])) == 0
+            and on (Hostname, gpu) (DCGM_FI_DEV_GPU_UTIL > 50)
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "GPU busy but NVLink idle on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
+            description: "Utilization is high while NVLink traffic is zero - looks like a link/partner failure."

@@ -1,0 +1,253 @@
+# gpu-sim/dcgm-exporter-fake-daemonset.yaml
+#
+# 路线 1 的“不用 Helm”版：直接 apply 就能跑，绕开 chart 的 arguments/config 不确定性。
+#
+# 它的主体是从官方仓库 deployment/examples/dcgm-exporter.yaml（main 分支，逐字取回）
+# 抄来的，**只改了下面 6 处**，每处都用 "# gpu-sim 改动" 标出：
+#   1. 所有名字加 -fake 后缀 + 加一套 gpu-sim 的 label（避免和你可能同时装的 Helm release 撞名）
+#   2. env 里加 DCGM_EXPORTER_USE_FAKE_GPUS: "true"
+#   3. env 里加 DCGM_EXPORTER_COLLECTORS，指向下面 ConfigMap 挂进来的旧名 CSV
+#   4. 加 ConfigMap dcgm-exporter-fake-counters + 单文件挂载（subPath），不遮 config.yaml
+#   5. 加 tolerations: operator: Exists（GPU 污点节点也 schedulable；本例上游没有这段）
+#   6. 加 ServiceMonitor（可选；不需要就删掉最后一段）
+# 上游的 automountServiceAccountToken / pod-gpu-resources hostPath / securityContext /
+# resources / ports 全部原样保留。
+#
+# 已核实（可以放心照抄）：
+#   - image "nvcr.io/nvidia/k8s/dcgm-exporter:4.9.0" 这个 tag 出现在上游 example 里（逐字）
+#   - 上游注释原文："The image loads /etc/dcgm-exporter/config.yaml by default. The variables below override it."
+#   - env 名 DCGM_EXPORTER_LISTEN / DCGM_EXPORTER_KUBERNETES 是上游 example 里的原文
+#   - DCGM_EXPORTER_USE_FAKE_GPUS 是 --fake-gpus 的 env 名（pkg/cmd/app.go 逐字）
+#   - DCGM_EXPORTER_COLLECTORS 是 -f/--collectors 的 env 名，默认 /etc/dcgm-exporter/default-counters.csv
+#   - env/flag 覆盖 config 文件、且两者不合并（官方 etc/README.md 原文）
+#   - 往 /etc/dcgm-exporter 整个目录挂 volume 会把 config.yaml 遮住 → 本文件用 subPath 单文件挂载
+#   - 官方 chart 的 examples 目录里 securityContext 的 SYS_ADMIN 注释原文：
+#       "Required for profiling metrics (DCGM_FI_PROF_*)"
+#
+# 还没核实（所以这份文件不能保证一定成功）：
+#   - 4.9.0 镜像里到底带不带可注入的 NVML / nv-hostengine 能不能在没有 /dev/nvidia* 的节点上起来
+#   - fake 模式是否产出 NVLink/NVSwitch 字段
+#   - 4.9.0 的 CSV 解析器是否还接受旧名（下面 ConfigMap 用的是 3.x 旧名，为了让 gpu-sim 的
+#     面板/告警原样可用；证据只有 const.go 那句 "Deprecated names stay supported for
+#     custom collector files."）
+# apply 之后第一件事就是看 /metrics 里出现的是哪一代名字，见 README 的「⚠ 先确认指标命名代」。
+#
+# 安装（普通用户即可，只需要能读写 ~/.kube/config）：
+#   kubectl apply -n monitoring -f gpu-sim/dcgm-exporter-fake-daemonset.yaml
+#   kubectl -n monitoring rollout status ds/dcgm-exporter-fake
+#   kubectl -n monitoring logs ds/dcgm-exporter-fake --prefix=false | grep -iE 'fake|nvml|hosteng|error|fail'
+#   kubectl -n monitoring port-forward svc/dcgm-exporter-fake 9400:9400
+#   curl -s localhost:9400/metrics | grep -oE '^[A-Za-z0-9_]+' | sort -u | grep -i dcgm
+# 起不来（多半就是上面那条“没核实”的镜像/NVML 问题）→ 删掉这份，回到 gpu-sim 的路线 3。
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: "dcgm-exporter-fake-counters"
+  labels:
+    app.kubernetes.io/name: "dcgm-exporter-fake"
+data:
+  # 这份 CSV 的字段名全部来自 3.x 时代的上游默认清单（逐字），见 gpu-sim/oldnames-counters.csv。
+  # ECC 四行和 NVLink 错误计数四行在上游是注释状态，这里直接打开，因为 gpu-sim/dashboard.json
+  # 的 ECC 面板和 NVLink 告警要用它们；字段名合法性和其它行一样。
+  default-counters.csv: |
+    # DCGM FIELD, Prometheus metric type, help message
+    # Clocks
+    DCGM_FI_DEV_SM_CLOCK,  gauge, SM clock frequency (in MHz).
+    DCGM_FI_DEV_MEM_CLOCK, gauge, Memory clock frequency (in MHz).
+    # Temperature
+    DCGM_FI_DEV_MEMORY_TEMP, gauge, Memory temperature (in C).
+    DCGM_FI_DEV_GPU_TEMP,    gauge, GPU temperature (in C).
+    # Power
+    DCGM_FI_DEV_POWER_USAGE,              gauge, Power draw (in W).
+    DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, counter, Total energy consumption since boot (in mJ).
+    # PCIE
+    DCGM_FI_PROF_PCIE_TX_BYTES,  counter, Total number of bytes transmitted through PCIe TX via NVML.
+    DCGM_FI_PROF_PCIE_RX_BYTES,  counter, Total number of bytes received through PCIe RX via NVML.
+    DCGM_FI_DEV_PCIE_REPLAY_COUNTER, counter, Total number of PCIe retries.
+    # Utilization (the sample period varies depending on the product)
+    DCGM_FI_DEV_GPU_UTIL,      gauge, GPU utilization (in %).
+    DCGM_FI_DEV_MEM_COPY_UTIL, gauge, Memory utilization (in %).
+    DCGM_FI_DEV_ENC_UTIL,      gauge, Encoder utilization (in %).
+    DCGM_FI_DEV_DEC_UTIL ,     gauge, Decoder utilization (in %).
+    # Errors and violations
+    DCGM_FI_DEV_XID_ERRORS,              gauge,   Value of the last XID error encountered.
+    # Memory usage
+    DCGM_FI_DEV_FB_FREE, gauge, Frame buffer memory free (in MB).
+    DCGM_FI_DEV_FB_USED, gauge, Frame buffer memory used (in MB).
+    # ECC（上游是注释行，这里打开给 gpu-sim 面板用）
+    DCGM_FI_DEV_ECC_SBE_VOL_TOTAL, counter, Total number of single-bit volatile ECC errors.
+    DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Total number of double-bit volatile ECC errors.
+    DCGM_FI_DEV_ECC_SBE_AGG_TOTAL, counter, Total number of single-bit persistent ECC errors.
+    DCGM_FI_DEV_ECC_DBE_AGG_TOTAL, counter, Total number of double-bit persistent ECC errors.
+    # Retired pages
+    # DCGM_FI_DEV_RETIRED_SBE,     counter, Total number of retired pages due to single-bit errors.
+    # DCGM_FI_DEV_RETIRED_DBE,     counter, Total number of retired pages due to double-bit errors.
+    # DCGM_FI_DEV_RETIRED_PENDING, counter, Total number of pages pending retirement.
+    # NVLink（真实 DCGM 只给所有链路的加总，没有逐链路 label；上游把错误计数四行注释掉了）
+    DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL, counter, Total number of NVLink flow-control CRC errors.
+    DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL, counter, Total number of NVLink data CRC errors.
+    DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL,   counter, Total number of NVLink retries.
+    DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL, counter, Total number of NVLink recovery errors.
+    DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL,            counter, Total number of NVLink bandwidth counters for all lanes
+    # VGPU License status
+    DCGM_FI_DEV_VGPU_LICENSE_STATUS, gauge, vGPU License status
+    # Remapped rows
+    DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, counter, Number of remapped rows for uncorrectable errors
+    DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS,   counter, Number of remapped rows for correctable errors
+    DCGM_FI_DEV_ROW_REMAP_FAILURE,           gauge,   Whether remapping of rows has failed
+    # Static configuration information. These appear as labels on the other metrics
+    DCGM_FI_DRIVER_VERSION,        label, Driver Version
+    # 下面这些 gpu-sim 面板用到、但这份上游 CSV 里没有，且我没逐字核实它们在你那个版本的
+    # 字段表里存在，所以保持注释；确认存在再去掉 '# '：
+    # DCGM_FI_DEV_FB_TOTAL, gauge, Frame buffer memory total (in MB).
+    # DCGM_FI_DEV_BAR1_TOTAL, gauge, Total BAR1 memory of the GPU (in MB).
+    # DCGM_FI_DEV_BAR1_USED, gauge, Used BAR1 memory of the GPU (in MB).
+    # DCGM_FI_DEV_BAR1_FREE, gauge, Free BAR1 memory of the GPU (in MB).
+    # DCGM_FI_DEV_FAN_SPEED, gauge, Fan speed for the GPU in percent %.
+    # DCGM_FI_DEV_ROW_REMAP_PENDING, gauge, Whether remapping of rows is pending on the GPU.
+
+---
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: "dcgm-exporter-fake"          # gpu-sim 改动 1
+  labels:
+    app.kubernetes.io/name: "dcgm-exporter-fake"
+    app.kubernetes.io/version: "4.9.0"
+spec:
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: "dcgm-exporter-fake"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: "dcgm-exporter-fake"
+        app.kubernetes.io/version: "4.9.0"
+      name: "dcgm-exporter-fake"
+    spec:
+      automountServiceAccountToken: false
+      # gpu-sim 改动 5：上游 example 本体没有 tolerations；官方另给一个补丁文件
+      # deployment/examples/gpu-tainted-nodes-patch.yaml，逐字内容是
+      #   tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
+      # 这里用不带 key/effect 的 operator: "Exists"（= 全都容忍），对你这种"根本没有 GPU 污点"
+      # 的节点和"有污点"的节点都一律 schedulable，最省事。
+      tolerations:
+      - operator: "Exists"
+      containers:
+      - image: "nvcr.io/nvidia/k8s/dcgm-exporter:4.9.0"
+        # The image loads /etc/dcgm-exporter/config.yaml by default. The variables below override it.
+        env:
+        - name: "DCGM_EXPORTER_LISTEN"
+          value: ":9400"
+        - name: "DCGM_EXPORTER_KUBERNETES"
+          value: "true"
+        # gpu-sim 改动 2：--fake-gpus 的 env 写法（和 arguments: ["--fake-gpus"] 等价）
+        - name: "DCGM_EXPORTER_USE_FAKE_GPUS"
+          value: "true"
+        # gpu-sim 改动 3：用旧名 CSV，好让 gpu-sim/dashboard.json 和 14 条告警原样可用。
+        # 这一行也是"我到底装到了哪一代名字"的开关：删掉这两行就是官方 4.9.0 的新名。
+        - name: "DCGM_EXPORTER_COLLECTORS"
+          value: "/etc/dcgm-exporter/default-counters.csv"
+        # Optional field-watch retention overrides. Both limits cannot be disabled together.
+        # - name: "DCGM_EXPORTER_WATCH_MAX_KEEP_AGE"
+        #   value: "10m"
+        # - name: "DCGM_EXPORTER_WATCH_MAX_KEEP_SAMPLES"
+        #   value: "0"
+        - name: "NODE_NAME"
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        name: "dcgm-exporter-fake"
+        ports:
+        - name: "metrics"
+          containerPort: 9400
+        securityContext:
+          runAsNonRoot: false
+          runAsUser: 0
+          capabilities:
+            add: ["SYS_ADMIN"]  # Required for profiling metrics (DCGM_FI_PROF_*)
+            drop: ["ALL"]
+          allowPrivilegeEscalation: false
+          # readOnlyRootFilesystem: true  # Enable if tmpfs volumes are configured
+          # Note: For non-root without profiling metrics, use:
+          # runAsNonRoot: true, runAsUser: 1000, and remove SYS_ADMIN from capabilities.add
+        volumeMounts:
+        - name: "pod-gpu-resources"
+          readOnly: true
+          mountPath: "/var/lib/kubelet/pod-resources"
+        # gpu-sim 改动 4：subPath 单文件挂载，不会把同目录的 config.yaml 遮住
+        - name: "counters"
+          readOnly: true
+          mountPath: "/etc/dcgm-exporter/default-counters.csv"
+          subPath: "default-counters.csv"
+        resources:
+          limits:
+            cpu: 200m
+            memory: 256Mi
+          requests:
+            cpu: 100m
+            memory: 128Mi
+            ephemeral-storage: 100Mi
+      volumes:
+      - name: "pod-gpu-resources"
+        hostPath:
+          path: "/var/lib/kubelet/pod-resources"
+      # gpu-sim 改动 4（配套）
+      - name: "counters"
+        configMap:
+          name: "dcgm-exporter-fake-counters"
+          defaultMode: 0444
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: "dcgm-exporter-fake"          # gpu-sim 改动 1
+  labels:
+    app.kubernetes.io/name: "dcgm-exporter-fake"
+    app.kubernetes.io/version: "4.9.0"
+spec:
+  # gpu-sim 改动：上游这里是普通 ClusterIP；改 None（headless）让 ServiceMonitor
+  # 直接抓到每个节点上的 pod（否则只抓到一个 pod 的数据）
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: "dcgm-exporter-fake"
+  ports:
+  - name: "metrics"
+    port: 9400
+
+---
+
+# gpu-sim 改动 6：ServiceMonitor，纯可选；不装 Prometheus Operator 就删掉这段。
+# 官方 deployment/examples/service-monitor.yaml 逐字内容只有：metadata.name/labels
+# （labels = app.kubernetes.io/name + app.kubernetes.io/version）、spec.selector.matchLabels、
+# endpoints: [{port: "metrics", path: "/metrics"}] —— 没有 release 标签、没有 namespaceSelector、
+# 没有 interval。所以你照官方 example 装也照样不会被抓：kube-prometheus-stack 默认只挑带
+# release=<你的 release 名> 的 ServiceMonitor（prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues: true，已逐字核实）。
+# 两种官方写法任选：① 取消下面 release 标签注释并改成你的 release 名；
+# ② 装完直接 kubectl -n monitoring label servicemonitor ... release=<release> --overwrite。
+# namespaceSelector / interval / honorLabels 是本文件比官方 example 多加的（不是官方原文）。
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: "dcgm-exporter-fake"
+  labels:
+    app.kubernetes.io/name: "dcgm-exporter-fake"
+    # release: kube-prometheus-stack        # ← 改成你的 release 名
+spec:
+  namespaceSelector:
+    matchNames:
+    - "monitoring"                          # ← 改成你 apply 用的 namespace
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: "dcgm-exporter-fake"
+  endpoints:
+  - port: "metrics"
+    interval: "30s"
+    path: "/metrics"
+    honorLabels: true

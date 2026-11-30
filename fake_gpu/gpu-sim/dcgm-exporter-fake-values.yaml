@@ -1,0 +1,64 @@
+# gpu-sim/dcgm-exporter-fake-values.yaml
+# 给官方 chart 4.9.0（repo 里的 deployment/ 目录）用的 values 文件：
+# 目标是在**没有 GPU、没有 NVIDIA 驱动**的 Ubuntu 节点上先把 dcgm-exporter 起来试。
+#
+# 必须先知道的限制（决定这份 values 的定位）：
+#   --fake-gpus 只“放行”DCGM 报出的假设备，它自己不造卡。卡要由 DCGM 的 NVML Injection 提供
+#   （NVML_INJECTION_MODE=True + NVML_YAML_FILE=<yaml>，靠注入版 libnvml_injection.so），而 Bazel
+#   的 product 目标只 stage Go 二进制（dcgm-exporter）+ license，注入库很可能不在官方发布镜像里。
+#   ⇒ 这份 values 的作用是“把 flag 正确递进去、看官方镜像能起成什么样”，不是“起来就一定有数据”。
+#   要确定曲线先跑起来，用本目录路线 3（manifests.yaml），它不装任何 NVIDIA 组件。
+
+image:
+  repository: nvcr.io/nvidia/k8s/dcgm-exporter
+  tag: "4.9.0"                    # tag 是字符串。4.8.4 是最后一份默认 CSV 还用 3.x 旧名的版本
+
+# arguments 直接进容器命令行（chart 的 AGENTS.md 原文："arguments pass directly to dcgm-exporter.
+# Use real flag names from pkg/cmd/app.go."）。--fake-gpus 的 Usage 逐字是
+# "Accept GPUs that are fake, for testing purposes only"，而且它在 config 文件里**没有对应 key**，
+# 所以只能走 arguments 或 extraEnv（等价 env：DCGM_EXPORTER_USE_FAKE_GPUS=true）。
+arguments:
+  - "--fake-gpus"
+
+# 指标清单（customMetrics 那条 values key 在 4.9.0 已被标 Deprecated，这句我仍是 [PARTIAL]）：
+#   4.9.0 的 chart 把 metrics ConfigMap（默认 release 下名叫 dcgm-exporter-metrics，data key 固定
+#   是 metrics）挂成**目录** /etc/dcgm-exporter/chart/metrics，里面的文件名是 default-counters.csv，
+#   并且 chart 自己禁止 subPath（tests/static/chart_paths_test.go + tests/k8s/chart_mounts_contract_test.go）。
+#   4.9.0 的 chart 不再覆盖镜像自带的 /etc/dcgm-exporter/default-counters.csv。
+# 想喂旧名 CSV，两条写法：
+#   (1) 旧 key（省事，但已 Deprecated）：
+#         helm upgrade -i dcgm-exporter ./deployment -f ../gpu-sim/dcgm-exporter-fake-values.yaml \
+#           --set-file customMetrics=gpu-sim/oldnames-counters.csv
+#       用完 helm get values dcgm-exporter 复核整段内容进去了。
+#   (2) 4.9.0 的 config 形状（推荐，config 值优先于挂载文件，arguments/extraEnv 又优先于 config）：
+#         config:
+#           metrics:
+#             - file: /etc/dcgm-exporter/chart/metrics/default-counters.csv
+#       然后自己把 oldnames-counters.csv 塞进那个 ConfigMap 的 metrics key，或直接指镜像自带那份：
+#       file: /etc/dcgm-exporter/default-counters.csv
+# 坑：repo 里 deployment/files/default-counters.csv 是 symlink -> ../../etc/default-counters.csv。
+# Ubuntu 上 clone 没事；Windows 或 core.symlinks=false 的 checkout 上 helm template ./deployment 会直接
+# fail，报错原文 "source-chart defaults need symlink support; run 'task helm:package' to build a
+# self-contained chart"。给 customMetrics 或 config.metrics[].file 都能绕过 files/。
+# 另一句 chart 原文（[PARTIAL]，我还没逐字解码到）："The nodes need the NVIDIA driver." 以及没有
+# Prometheus Operator CRD 时要 --set serviceMonitor.enabled=false。
+
+tolerations:
+  - operator: "Exists"            # GPU 节点的污点要容忍；官方也给了等价的 gpu-tainted-nodes-patch.yaml
+
+serviceMonitor:
+  enabled: true                   # 集群里没有 monitoring.coreos.com CRD 就改 false（默认值我仍是 [PARTIAL]）
+  interval: 30s
+  scrapeTimeout: 25s
+  honorLabels: true               # 别让 Prometheus 的 job/instance 覆盖指标自带的 label
+  # kube-prometheus-stack 用默认 selector 时，ServiceMonitor 还得补 release 标签才会被选中：
+  #   kubectl -n monitoring label servicemonitor <名字> release=<你的 release 名> --overwrite
+
+# 已核实：4.9.0 的 values.yaml 里**没有** fakeGPU 之类的 key，也没有 --topology 之类的 flag。
+# chart 4.9.0 也不再创建 dcgm-exporter-read-cm Role（deprecated 的 --configmap-data 需要你自己的
+# Role + 挂载 token，chart 原文建议用 config.metrics[].file 代替）。
+#extraEnv:
+#  - name: NVML_INJECTION_MODE
+#    value: "True"
+#  - name: NVML_YAML_FILE
+#    value: /etc/dcgm-exporter/injection/H200.yaml
