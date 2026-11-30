@@ -386,9 +386,13 @@ check("HOSTNAME injected from spec.nodeName",
 
 env_names = {e.get("name") for e in container.get("env", [])}
 script_text = open(os.path.join(HERE, "gpu_metrics_sim.py"), encoding="utf-8").read()
-script_env = set(re.findall(r'en(?:v|v_num)\("([A-Z_]+)"', script_text))
+script_env = set(re.findall(r'en(?:v|v_num)\("([A-Z][A-Z0-9_]*)"', script_text))
 check("every env var set in the DaemonSet is read by the script",
-      bool(env_names) and all(name in env_names for name in env_names),
+      bool(env_names) and all(name in script_env or name in
+                               {"PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "POD_NAME", "HOSTNAME"}
+                               for name in env_names),
+      # 注意：[A-Z0-9_] 里的 0-9 不能省，MODEL_BAR1_TOTAL_MIB 这种带数字的名字以前会被截成 MODEL_BAR，
+      # 于是白报一条 "unused in script"（脚本其实读了它）。
       "unused in script: %s" % sorted(n for n in env_names if n not in script_env and n not in
                                       {"PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "POD_NAME", "HOSTNAME"}))
 numeric = {e["name"]: e.get("value") for e in container.get("env", []) if isinstance(e.get("value"), str)}

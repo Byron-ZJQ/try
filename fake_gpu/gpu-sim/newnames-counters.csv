@@ -31,6 +31,33 @@
 # 万一某个名字在你实际装到的版本里不被认：pod 会启动即退出并点名那个 field；
 # 把那一行行首加 "# " 注释掉即可，或用官方逃生阀 --disable-startup-validate
 # （etc/config.yaml 的 "Flags with no key in this file" 段原文列了它）。
+#
+# ★ 走官方 chart 时的正确入口（本轮 deployment/values.yaml 全文定案，别再按旧说法写）：
+#   - customMetrics 已废弃，原文："customMetrics is deprecated: list the metrics in
+#     config.metrics[].fields instead of setting file."，官方给的逐字示例：
+#     - {name: DCGM_FI_DEV_GPU_TEMP_CELSIUS, prometheus_type: gauge, help: GPU temperature (in C).}
+#     - {name: DCGM_FI_DEV_BOARD_POWER_WATTS, prometheus_type: gauge, help: Power draw (in W).}
+#   - 把这份 CSV 挂到 /etc/dcgm-exporter/default-counters.csv 会让 **chart 渲染直接失败**
+#     （原文："Mounting at /etc/dcgm-exporter/default-counters.csv fails the render while the chart
+#      renders config and no config.metrics[].file names that path (the default does not): list the
+#      metrics in config.metrics[].fields instead, or point config.metrics[].file at your own file."）
+#     ⇒ 走 chart 就两条路：config.metrics[].fields 内联，或 config.metrics[].file 指向你自己挂的路径
+#       （挂载一定要 subPath：往 /etc/dcgm-exporter 整目录挂 volume 会把 config.yaml 遮住，
+#        exporter 启动即失败并点名该文件与 DCGM_EXPORTER_CONFIG_FILE —— etc/README.md 原文）。
+#       chart 自己那份清单在 /etc/dcgm-exporter/chart/metrics/default-counters.csv，chart 从不往
+#       /etc/dcgm-exporter 根目录挂东西，就是为了躲这个坑。
+#   - gpu-operator 路线的入口是 ClusterPolicy CR，不是这套 values：dcgmExporter.config.existingConfigMap +
+#     existingConfigMapKey，原文要求 data key 固定叫 "dcgm-metrics.csv"；而且 chart 的 dcgmExporter 段
+#     **没有 args key**（CRD 里有 spec.dcgmExporter.args）⇒ 走 Helm 只能开 env，要塞 flag 得直接改 CR。
+#   - 行数别贪多：官方测试夹具注释原文说 DCGM 一次最多 watch **127 个 field**，全打开（尤其 ECC/throttle 那批）
+#     会被 hostengine 拒；宁可拆两份清单或两套 watch。
+#   - 想手工验某个字段到底有没有值：dcgmi dmon -e <field_id>（官方 e2e 的记录格式原文
+#     "dcgmi dmon -e 230, field 230, 3 samples, 24 GPU sample lines"）。
+#   - 本轮新增的逐字 field id（来自 pkg/cmd/testdata/explain-overrides-verbose.txt）：
+#     DCGM_FI_DEV_SM_CLOCK_HERTZ=100、DCGM_FI_DEV_BOARD_POWER_WATTS=155、
+#     DCGM_FI_DEV_BOARD_POWER_LIMIT_ENFORCED_WATTS=164、DCGM_FI_DEV_XID_ERROR=230。
+#   - 官方 help 文本的单位描述不一定可信：gpu-operator 注释示例把 DCGM_FI_PROF_PCIE_TX_BYTES 写成 "in MiB"、
+#     DCGM_FI_DEV_GPU_UTIL 写成 "in %"（却是新名代）⇒ 以本文件上面的换算表为准，别拿 help 当单位依据。
 
 # Format
 # If line starts with a '#' it is considered a comment

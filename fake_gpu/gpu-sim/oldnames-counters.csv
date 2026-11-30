@@ -20,6 +20,26 @@
 # 在 4.9.0 **一定还能解析**。其余名字是否还在 legacy 表里，判定表还在做（见
 # gpu-sim/README.md 的「本轮逐字补充」）。注意：那份测试只要求**官方自带的 CSV** 用新名
 # （t.Errorf("%s uses legacy field name %s")），旧名只对这种自定义 CSV 有意义。
+#
+# 本轮新增（逐字来源已标）：
+#   - 4.8.x（commit 6fd7812…）与 4.9.0 的 internal/pkg/transformation/const.go **逐名比对**：两代都有
+#     pod / namespace / container（以及旧名 pod_name / pod_namespace / container_name），4.9 只多了
+#     pod_label_ 前缀 ⇒ **-o/--use-old-namespace 两代都只是换这三个 label 名，跟指标名无关**；
+#     面板/告警里用 pod、namespace、container 在两代都对。主机 label 在 4.9 是**小写 hostname**
+#     （3.x 那代是 Hostname）；FE_GPU 的型号 label 是 modelName、FE_LINK 的是 model_name（大小写不同）。
+#     内建 label 集合的逐字清单在 internal/pkg/metriclabels/labels.go（见 README 第 4 节）。
+#   - 需要 1.x 名字（dcgm_gpu_utilization 那一代）的对照表：官方 etc/1.x-compatibility-metrics.csv 全文已到手
+#     （3,746 B；每个 name↔field id 与 go-dcgm 的 legacy_fields.csv 对得上），可以直接当 dashboard 迁移映射用；
+#     它自己仍是 deprecated（原文 "Deprecated: this file will be removed in a later release."）。
+#   - 一份清单最多 watch **127 个 field**（官方测试夹具注释原文）⇒ 旧名 + 新名 + ECC/throttle 全开会超，
+#     别指望一个 exporter 实例把你这两份 CSV 一次收完。
+#   - 走官方 chart：customMetrics 已废弃 → 写 config.metrics[].fields（或 config.metrics[].file 指你自己的路径）；
+#     gpu-operator 路线的 ConfigMap data key **固定叫 dcgm-metrics.csv**（原文），而且 dcgmExporter 段没有
+#     args key（CRD 里有 spec.dcgmExporter.args）⇒ 走 Helm 只能开 env。用 configMap.existingName 改完要
+#     rollout restart（原文 "The exporter reads this file only at startup, so restart the pods after editing it."）。
+#   - env 名 DCGM_EXPORTER_COLLECTORS 只有在 config 的 metrics[].file、-f 参数或这条 env 本身点名该路径时才生效
+#     （官方 chart 的 NOTES.txt 原文）⇒ 本目录那份手写 DaemonSet 里 -f 与这条 env 指的是同一个 subPath 挂载点，
+#     别只留 env。
 # 真翻车的话表现是 pod 启动即报错点名某个 field 名 —— 把那一行的行首加 # 注释掉即可。
 #
 # 挂载注意：不要把整个 ConfigMap 挂到 /etc/dcgm-exporter ——官方 etc/README.md 说运行时

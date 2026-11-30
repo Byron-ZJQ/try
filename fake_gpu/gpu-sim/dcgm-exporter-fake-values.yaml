@@ -1,64 +1,166 @@
 # gpu-sim/dcgm-exporter-fake-values.yaml
-# 给官方 chart 4.9.0（repo 里的 deployment/ 目录）用的 values 文件：
-# 目标是在**没有 GPU、没有 NVIDIA 驱动**的 Ubuntu 节点上先把 dcgm-exporter 起来试。
+# 给官方 chart 4.9.0（NVIDIA/dcgm-exporter 仓库里的 deployment/ 目录，或 helm repo 里同名 chart）
+# 用的 values 覆盖文件。目标：在**没有 GPU、没有 NVIDIA 驱动**的 Ubuntu 节点上先把官方
+# dcgm-exporter 起来，看看 fake 模式能走到哪一步。
 #
-# 必须先知道的限制（决定这份 values 的定位）：
-#   --fake-gpus 只“放行”DCGM 报出的假设备，它自己不造卡。卡要由 DCGM 的 NVML Injection 提供
-#   （NVML_INJECTION_MODE=True + NVML_YAML_FILE=<yaml>，靠注入版 libnvml_injection.so），而 Bazel
-#   的 product 目标只 stage Go 二进制（dcgm-exporter）+ license，注入库很可能不在官方发布镜像里。
-#   ⇒ 这份 values 的作用是“把 flag 正确递进去、看官方镜像能起成什么样”，不是“起来就一定有数据”。
-#   要确定曲线先跑起来，用本目录路线 3（manifests.yaml），它不装任何 NVIDIA 组件。
+# 这份文件里出现的每一个 values key 都在 4.9.0 的 deployment/values.yaml（15,464 B，
+# blob sha 5d6fe3c395c86cd59eac046e4f227a1f8205d263，全文取回）里逐字存在；注释里带引号的
+# 句子都是那个文件 / deployment/AGENTS.md / etc/README.md 的原文。
+#
+# 用之前必须知道的定位限制（决定这份 values 不能保证“起来就有曲线”）：
+#   --fake-gpus 的 Usage 原文是 "Accept GPUs that are fake, for testing purposes only"，
+#   它只**放行** DCGM 报出来的假设备，自己不造卡；卡要由 DCGM 的 NVML Injection 提供
+#   （NVML_INJECTION_MODE=True + NVML_YAML_FILE=<yaml>，靠注入版 libnvml_injection.so）。
+#   仓库 tests/container/README.md 的 Limitations 原文："Without GPU, containers will fail
+#   to start or return empty metrics"。
+#   ⇒ 这份 values 的作用是“把开关正确递进去、看官方镜像在没有驱动的节点上起成什么样”。
+#   要**立刻**有曲线可看，用同目录 manifests.yaml（路线 3，不装任何 NVIDIA 组件）。
+#
+# 已定案（4.9.0 的 values.yaml 全文可见，从 image: 到 networkPolicy.allowedPeers:）：
+#   里面**没有任何 fake / fakeGpus 之类的 key**。递 --fake-gpus 的官方通道只有
+#   arguments（chart 原文："Extra dcgm-exporter command line arguments, for flags with no
+#   `config` key."）或 extraEnv（等价 env：DCGM_EXPORTER_USE_FAKE_GPUS=true）。
+#   chart 只拒绝这几个开关的 arguments/extraEnv（原文列举）："the listen address, metrics file,
+#   web config file, debug dump enabled and directory, and the pod label, pod UID and DRA
+#   switches" —— fake 不在名单里，所以 --fake-gpus 走 arguments 是官方明确允许的用法；
+#   反过来：**别在 arguments 里写 -f/--collectors 或 -a/--listen**，chart 渲染时会拒。
+# 已定案 2：values 里**确实有 config: 这个 key**，chart 用它渲染 version 2 的 exporter 配置
+# （etc/README.md 原文："The Helm chart renders its own file from its `config` value, which
+# gives the same defaults with Kubernetes labels set to `auto`. With `config: null` the chart
+# uses this file."）。默认值要点：config.version: 2、metrics[0].name: default、
+# metrics[0].file: /etc/dcgm-exporter/chart/metrics/default-counters.csv、every: 30s、
+# enrichment.kubernetes: auto、container/dra/hpc_jobs: false、outputs.prometheus.listen: ":9400"
+# （注释原文 "port must equal service.port"）、sources.dcgm（不写 hostengine = 内置 hostengine）、
+# server.max_concurrent_scrapes: 16、observability.metrics.enabled: false。
+# 已定案 3（本轮补完，写在这里是因为它会决定你换指标清单的方式）：
+#   - **customMetrics 已废弃**（原文："customMetrics is deprecated: list the metrics in
+#     config.metrics[].fields instead of setting file."）⇒ 想只导出 NVLink 那几行，写进
+#     config.metrics[].fields（下面 EXAMPLE 段就是这份写法），或 config.metrics[].file 指到你自己的 CSV。
+#   - 想把自己的 CSV **挂到 /etc/dcgm-exporter/default-counters.csv 会让 chart 渲染直接失败**
+#     （原文："Mounting at /etc/dcgm-exporter/default-counters.csv fails the render while the chart
+#     renders config and no config.metrics[].file names that path (the default does not)"）。
+#     根因在 etc/README.md（原文）："Mounting a volume over /etc/dcgm-exporter hides config.yaml,
+#     and the exporter then stops at startup with an error naming the file and DCGM_EXPORTER_CONFIG_FILE."
+#     ⇒ chart 把自己渲染的所有文件都放在 **/etc/dcgm-exporter/chart/** 下并让 DCGM_EXPORTER_CONFIG_FILE
+#     指过去；手写 DaemonSet 才用 subPath 挂单文件（见 dcgm-exporter-fake-daemonset.yaml）。
+#   - 用 configMap.existingName 时 key 必须是**完整**配置文件（原文："Its key must hold a **complete**
+#     exporter configuration file; config is not used."）而且"the exporter reads this file only at
+#     startup, so restart the pods after editing it." ⇒ 改完 kubectl rollout restart。
+#   - arguments 的注入通道只此一条：被 chart 拒绝的是 listen 地址 / metrics 文件 / web config /
+#     debug dump / pod label / pod UID / DRA 开关（原文列举），**fake 不在里面**。
+# 已定案 4：gpu-operator 的 chart 在 **deployments/gpu-operator/**，它**不内嵌** dcgm-exporter 子 chart
+#   （Chart.yaml 的 dependencies 只有 node-feature-discovery），dcgmExporter 的值是写进 ClusterPolicy CR 的；
+#   它的 values.yaml 全文里没有任何 fake key，而且 dcgmExporter 段**没有 args**（CRD 里有 spec.dcgmExporter.args）
+#   ⇒ operator 路线开 fake 用 dcgmExporter.env: [{name: DCGM_EXPORTER_USE_FAKE_GPUS, value: "true"}]，
+#   NVML 注入的 env 加在同为 env 的 dcgm: 段（dcgm.enabled: true 起独立 hostengine pod）。完整写法与
+#   "没驱动就永远 NotReady 的 initContainer"见 README「第二轮逐字补充」第 2 节。
 
 image:
-  repository: nvcr.io/nvidia/k8s/dcgm-exporter
-  tag: "4.9.0"                    # tag 是字符串。4.8.4 是最后一份默认 CSV 还用 3.x 旧名的版本
+  repository: nvcr.io/nvidia/k8s/dcgm-exporter   # 4.9.0 values 原文默认就是这一对
+  tag: "4.9.0"                                   # 必须是字符串
+  digest: ""
+  # 同文件注释原文："Each release also publishes the same image as
+  # `<DCGM version>-<exporter version>-distroless`. Leave tag empty to use the chart's
+  # appVersion." ⇒ 想钉 distroless 变体就填那种 tag（确切拼法仍未逐字核实：装之前
+  # helm show values <repo>/deployment | grep -nE 'repository|tag|appVersion' 自己看一眼）。
+  # 私有镜像仓：repository 换成你们的前缀（例如 registry-op.appsflc101.k8s.paas.flctdc.com/
+  # monitoring/nvidia/k8s/dcgm-exporter），tag 别改。
 
-# arguments 直接进容器命令行（chart 的 AGENTS.md 原文："arguments pass directly to dcgm-exporter.
-# Use real flag names from pkg/cmd/app.go."）。--fake-gpus 的 Usage 逐字是
-# "Accept GPUs that are fake, for testing purposes only"，而且它在 config 文件里**没有对应 key**，
-# 所以只能走 arguments 或 extraEnv（等价 env：DCGM_EXPORTER_USE_FAKE_GPUS=true）。
 arguments:
-  - "--fake-gpus"
-
-# 指标清单（customMetrics 那条 values key 在 4.9.0 已被标 Deprecated，这句我仍是 [PARTIAL]）：
-#   4.9.0 的 chart 把 metrics ConfigMap（默认 release 下名叫 dcgm-exporter-metrics，data key 固定
-#   是 metrics）挂成**目录** /etc/dcgm-exporter/chart/metrics，里面的文件名是 default-counters.csv，
-#   并且 chart 自己禁止 subPath（tests/static/chart_paths_test.go + tests/k8s/chart_mounts_contract_test.go）。
-#   4.9.0 的 chart 不再覆盖镜像自带的 /etc/dcgm-exporter/default-counters.csv。
-# 想喂旧名 CSV，两条写法：
-#   (1) 旧 key（省事，但已 Deprecated）：
-#         helm upgrade -i dcgm-exporter ./deployment -f ../gpu-sim/dcgm-exporter-fake-values.yaml \
-#           --set-file customMetrics=gpu-sim/oldnames-counters.csv
-#       用完 helm get values dcgm-exporter 复核整段内容进去了。
-#   (2) 4.9.0 的 config 形状（推荐，config 值优先于挂载文件，arguments/extraEnv 又优先于 config）：
-#         config:
-#           metrics:
-#             - file: /etc/dcgm-exporter/chart/metrics/default-counters.csv
-#       然后自己把 oldnames-counters.csv 塞进那个 ConfigMap 的 metrics key，或直接指镜像自带那份：
-#       file: /etc/dcgm-exporter/default-counters.csv
-# 坑：repo 里 deployment/files/default-counters.csv 是 symlink -> ../../etc/default-counters.csv。
-# Ubuntu 上 clone 没事；Windows 或 core.symlinks=false 的 checkout 上 helm template ./deployment 会直接
-# fail，报错原文 "source-chart defaults need symlink support; run 'task helm:package' to build a
-# self-contained chart"。给 customMetrics 或 config.metrics[].file 都能绕过 files/。
-# 另一句 chart 原文（[PARTIAL]，我还没逐字解码到）："The nodes need the NVIDIA driver." 以及没有
-# Prometheus Operator CRD 时要 --set serviceMonitor.enabled=false。
+  - "--fake-gpus"          # chart 原文示例写法：Example: ["-n"] removes the hostname label.
+  # 想同时把 pod 归属 label 换成老写法：加一行 "-o"（等价 env DCGM_EXPORTER_USE_OLD_NAMESPACE=true）。
+  # 注意 -o 只改 pod/namespace/container 三个 **label** 的名字（变成 pod_name/pod_namespace/
+  # container_name），不改任何指标名 —— 指标名由下面的 metrics 清单决定。
+  # 逃生阀（启动被某个 field 名卡住时用，etc/config.yaml 的 "Flags with no key in this file" 段列了它）：
+  #   - "--disable-startup-validate"
 
 tolerations:
-  - operator: "Exists"            # GPU 节点的污点要容忍；官方也给了等价的 gpu-tainted-nodes-patch.yaml
+  - operator: "Exists"     # 默认只容忍 control-plane 污点（原文 tolerations 就一条 key:
+                           # node-role.kubernetes.io/control-plane），GPU 节点的污点要 Exists 才进得去
 
 serviceMonitor:
-  enabled: true                   # 集群里没有 monitoring.coreos.com CRD 就改 false（默认值我仍是 [PARTIAL]）
-  interval: 30s
+  enabled: true            # 默认即 true；集群里没有 monitoring.coreos.com CRD 才改 false
+  interval: 30s            # 下面三项都是 4.9.0 values 里逐字存在的 key
   scrapeTimeout: 25s
-  honorLabels: true               # 别让 Prometheus 的 job/instance 覆盖指标自带的 label
-  # kube-prometheus-stack 用默认 selector 时，ServiceMonitor 还得补 release 标签才会被选中：
+  honorLabels: true        # 默认是 false；改 true 免得 Prometheus 的 job/instance 覆盖自带 label
+  # kube-prometheus-stack 默认只挑带 release=<release 名> 的 ServiceMonitor
+  # （prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues: true，已逐字核实）。
+  # 最稳的做法是装完直接补标签（不用猜 additionalLabels 这种我没逐字核到全的 key）：
   #   kubectl -n monitoring label servicemonitor <名字> release=<你的 release 名> --overwrite
+  # 或者放开选择器：helm upgrade ... --set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false
 
-# 已核实：4.9.0 的 values.yaml 里**没有** fakeGPU 之类的 key，也没有 --topology 之类的 flag。
-# chart 4.9.0 也不再创建 dcgm-exporter-read-cm Role（deprecated 的 --configmap-data 需要你自己的
-# Role + 挂载 token，chart 原文建议用 config.metrics[].file 代替）。
+# ---------------------------------------------------------------------------
+# 指标清单怎么写（4.9.0 的新形状，逐字）。**默认不动就行**：chart 会把它自己那份
+# files/default-counters.csv（symlink -> ../../etc/default-counters.csv，内容已是 4.9 新名）
+# 塞进 <release>-metrics ConfigMap 的 metrics key，挂成目录 /etc/dcgm-exporter/chart/metrics，
+# 再由 config.metrics[0].file 指过去。
+#
+# customMetrics 这条老 key 官方已标废弃，替代写法是**内联结构化 fields**（values.yaml 原文）：
+#   "customMetrics is deprecated: list the metrics in config.metrics[].fields instead of
+#    setting `file`."，并给了逐字示例
+#   fields:
+#     - {name: DCGM_FI_DEV_GPU_TEMP_CELSIUS, prometheus_type: gauge, help: GPU temperature (in C).}
+#     - {name: DCGM_FI_DEV_BOARD_POWER_WATTS, prometheus_type: gauge, help: Power draw (in W).}
+# 想要本目录的 4.9 新名全集，就把 newnames-counters.csv 的每一行改成上面那种三元组；
+# 想要 3.x 旧名（本目录的面板/告警那一代），就用 oldnames-counters.csv 的行改出来的 fields ——
+# 官方 transformation/const.go 注释原文 "Deprecated names stay supported for custom collector
+# files." 支持这么写，但**单位跟着名字走**（旧名 = 百分比/MHz/MiB/mJ，新名 = 比例/Hz/bytes/J）。
+#
+# 原文警告（照抄，这条能省你一次 fail）：
+#   "Mounting at /etc/dcgm-exporter/default-counters.csv fails the render while the chart
+#    renders `config` and no config.metrics[].file names that path (the default does not):
+#    list the metrics in config.metrics[].fields instead, or point config.metrics[].file at
+#    your own file."
+# ⇒ 走 chart 就别把 CSV 挂到 /etc/dcgm-exporter/default-counters.csv；走同目录那份手写
+#   daemonset（不经 chart）才可以，因为它用的是 exporter 自己的默认路径。
+#
+# 要取消下面这段注释就用内联 fields（示例是 4.9 新名的核心几行；Helm 对 map 是深合并、
+# 对 list 是整体替换，所以 metrics 这一条要写全）：
+# === EXAMPLE BEGIN config（去掉整段的 # 就能用；本目录的检查脚本会把这段剥掉 # 单独解析）===
+#config:
+#  version: 2
+#  metrics:
+#    - name: default
+#      fields:
+#        - {name: DCGM_FI_DEV_GPU_UTIL_RATIO, prometheus_type: gauge, help: GPU utilization as a ratio.}
+#        - {name: DCGM_FI_DEV_GPU_TEMP_CELSIUS, prometheus_type: gauge, help: GPU temperature (in C).}
+#        - {name: DCGM_FI_DEV_BOARD_POWER_WATTS, prometheus_type: gauge, help: Power draw (in W).}
+#        - {name: DCGM_FI_DEV_SM_CLOCK_HERTZ, prometheus_type: gauge, help: SM clock frequency in hertz.}
+#        - {name: DCGM_FI_DEV_FB_USED_BYTES, prometheus_type: gauge, help: Used framebuffer memory in bytes.}
+#        - {name: DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND, prometheus_type: gauge, help: Total NVLink throughput across all lanes in bytes per second.}
+#        - {name: DCGM_FI_SYSTEM_DRIVER_VERSION, prometheus_type: label, help: Driver Version}
+#  sources:
+#    dcgm:
+#      # 这一行是"接外部 DCGM host engine"的官方入口（values.yaml 原文注释：
+#      # "# hostengine: host123:5555  # a running DCGM host engine (tcp://, unix://, vsock://);
+#      # omit for embedded"）。想用 NVML 注入版 nv-hostengine（带 libnvml_injection.so 的那个）
+#      # 就填它的地址，而不是去跟镜像里的内置 hostengine 较劲。
+#      hostengine: ""
+# === EXAMPLE END config ===
+
+# === EXAMPLE BEGIN extraEnv（去掉整段的 # 就能用）===
 #extraEnv:
 #  - name: NVML_INJECTION_MODE
 #    value: "True"
 #  - name: NVML_YAML_FILE
 #    value: /etc/dcgm-exporter/injection/H200.yaml
+#  # 注入用的 yaml 文件要自己挂进去；这个 env 名字来自 NVIDIA/DCGM 仓库 nvml-injection 那份文档
+#  # （不是 dcgm-exporter 的 key，所以这里是 [UNCERTAIN]：在你实际装到的 DCGM 版本上先确认）。
+# === EXAMPLE END extraEnv ===
+
+# 其它已逐字核到的默认值，按需覆盖（不用全写，Helm 深合并）：
+#   securityContext: runAsUser: 0 / runAsNonRoot: false / capabilities.add: ["SYS_ADMIN"]
+#     （values.yaml 里的注释原文 "# Required for profiling metrics (DCGM_FI_PROF_*), drop: ["ALL"],
+#      allowPrivilegeEscalation: false"）⇒ 采 profiling 指标的权限**默认就够了**，别自己删。
+#   priorityClassName: "system-node-critical"；hostPID/hostNetwork: false；runtimeClassName: ""
+#   resources: limits {cpu: 200m, memory: 512Mi} / requests {cpu: 100m, memory: 128Mi,
+#     ephemeral-storage: 100Mi}（要跑大集群嫌小就整体覆盖，别只写一半）
+#   startupProbe: enabled: true, periodSeconds: 5, failureThreshold: 60
+#     （没有驱动的节点上 exporter 可能起得慢或干脆不 ready，这段别关掉，关了 DaemonSet 会一直 NotReady）
+#   rollingUpdate: maxUnavailable: 1 / maxSurge: 0（原文 "Exactly one of maxUnavailable and
+#     maxSurge must be nonzero"）
+#   kubeletPath: "/var/lib/kubelet/pod-resources"（kubernetes enrichment 读 pod-resources 的路径）
+#   configMap.existingName / key：原文 "Its `key` must hold a **complete** exporter configuration
+#     file; `config` is not used. The exporter reads this file only at startup, so restart the
+#     pods after editing it." ⇒ 改 ConfigMap 里那份 config.yaml 之后必须 rollout restart。
+#     这条是对 **config 文件** 的原话；指标 CSV 会不会热加载我没有逐字核到，别当结论用。

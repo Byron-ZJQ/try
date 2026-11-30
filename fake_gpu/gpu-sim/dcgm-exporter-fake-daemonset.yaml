@@ -24,12 +24,29 @@
 #   - 官方 chart 的 examples 目录里 securityContext 的 SYS_ADMIN 注释原文：
 #       "Required for profiling metrics (DCGM_FI_PROF_*)"
 #
-# 还没核实（所以这份文件不能保证一定成功）：
-#   - 4.9.0 镜像里到底带不带可注入的 NVML / nv-hostengine 能不能在没有 /dev/nvidia* 的节点上起来
-#   - fake 模式是否产出 NVLink/NVSwitch 字段
+# 本轮补上的结论（把之前两条"没核实"收窄了）：
+#   - fake 这个开关**既不造卡也不造曲线**：exporter 里读它的地方是
+#     internal/pkg/collector/p2p_status_collector.go，fake 时它直接喂合成值
+#     dcgm.NvLinkP2PStatus{Gpus: [][]dcgm.Link_State{{0,1},{1,0}}}（UUID 用 Source.SyntheticGPUUUID），
+#     不开时报错原文 "… collector is disabled" ⇒ **只有 P2P / NVLink 状态这类"探测型"collector 会变**，
+#     温度/功耗/利用率/NVLink 流量都得靠 DCGM 的 NVML 注入（NVML_INJECTION_MODE=True +
+#     NVML_YAML_FILE=<yaml>，注入 YAML 在 NVIDIA/DCGM 的 nvml-injection/ 目录，分支 master，main 404）；
+#     DCGM 原文还要求 "a A development build with NVML injection (nv-hostengine and dcgmi on PATH)"
+#     "and must run as root" —— 本文件正好是 runAsUser: 0 + SYS_ADMIN，方向没错。
+#   - NVSwitch 的字段名在整个 exporter/DCGM 文本里搜不到字面量（etc/ 只有 6 个文件、没有 NVSwitch 专用
+#     CSV；signalcatalog 没有 testdata）⇒ 别指望任何 CSV 里有 NVSwitch 行；要定案就跑
+#     grep -n -E 'NVSWITCH|nvswitch' DCGM/pkg/dcgm/dcgm_fields.h（见 README「第二轮逐字补充」第 5 节）。
+#   - 一份清单别超过 **127 个 field**（官方测试夹具注释原文说的 DCGM watch 上限），
+#     手工验某字段有没有值用 dcgmi dmon -e <field_id>（已知 id：SM_CLOCK_HERTZ=100、
+#     BOARD_POWER_WATTS=155、DEV_XID_ERROR=230，逐字来自 pkg/cmd/testdata/explain-overrides-verbose.txt）。
+# 仍然没核实（所以这份文件不能保证一定成功）：
+#   - 4.9.0 镜像里到底带不带 nv-hostengine / dcgmi / 可注入的 NVML，以及能不能在没有 /dev/nvidia*
+#     的节点上起来（仓库里没有静态清单可查，只能自己验：
+#     docker run --rm --entrypoint ls nvcr.io/nvidia/k8s/dcgm-exporter:4.9.0 -la /usr/bin /usr/lib64）
 #   - 4.9.0 的 CSV 解析器是否还接受旧名（下面 ConfigMap 用的是 3.x 旧名，为了让 gpu-sim 的
-#     面板/告警原样可用；证据只有 const.go 那句 "Deprecated names stay supported for
-#     custom collector files."）
+#     面板/告警原样可用；证据是 const.go 那句 "Deprecated names stay supported for
+#     custom collector files." 加上旧名常量仍留在 transformation/const.go 里；逐名判定表在
+#     go-dcgm 的 const_fields.go（269 KB），我这侧抓不下来）
 # apply 之后第一件事就是看 /metrics 里出现的是哪一代名字，见 README 的「⚠ 先确认指标命名代」。
 #
 # 安装（普通用户即可，只需要能读写 ~/.kube/config）：
@@ -39,6 +56,13 @@
 #   kubectl -n monitoring port-forward svc/dcgm-exporter-fake 9400:9400
 #   curl -s localhost:9400/metrics | grep -oE '^[A-Za-z0-9_]+' | sort -u | grep -i dcgm
 # 起不来（多半就是上面那条“没核实”的镜像/NVML 问题）→ 删掉这份，回到 gpu-sim 的路线 3。
+#
+# 顺带一条本轮定案（免得你走另一条路时踩同一个坑）：如果你用 **gpu-operator**（ClusterPolicy）而不是这份
+# 文件，它的 dcgm-exporter DaemonSet 里有个 initContainer 会**永远**等这个条件（原文）：
+#   until [ -f /run/nvidia/validations/toolkit-ready ] && { grep -qsx live /sys/module/nvidia/initstate || [ -e /dev/dxg ]; }; do ... sleep 5; done
+# 没驱动就永远 NotReady；而且 pod 还带 nodeSelector: nvidia.com/gpu.deploy.dcgm-exporter: "true"（hostengine
+# 那个是 nvidia.com/gpu.deploy.dcgm）。⇒ 走 operator 至少要自己打这两个 label + 伪造/删掉这个 gate。
+# 细节（含 dcgmExporter 段没有 args key、只能用 env）在 README「第二轮逐字补充」第 2 节。
 
 apiVersion: v1
 kind: ConfigMap
