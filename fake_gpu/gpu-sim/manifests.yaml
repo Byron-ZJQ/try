@@ -214,18 +214,27 @@ metadata:
     # release: kube-prometheus-stack
 spec:
   groups:
+    # Every rule below matches BOTH dcgm-exporter name generations, because the two
+    # generations are not just renames - the units change too (4.9.0's default CSV
+    # measures ratios instead of per-cent, hertz instead of MHz, bytes instead of MiB;
+    # the official conversion names live in internal/pkg/signalcatalog/types.go:
+    # "percent-to-ratio", "megahertz-to-hertz", "mebibytes-to-bytes"). That is why the
+    # 4.9 branches compare against 0.5 / 1200000000 instead of 50 / 1200.
+    # `or` never duplicates an alert: Prometheus drops the right-hand series when the
+    # left-hand side already has the same label set, and our simulator emits identical
+    # label sets for both generations.
     - name: gpu-sim.gpu.health
       rules:
         - alert: GpuExporterAbsent
-          expr: absent(DCGM_FI_DEV_GPU_UTIL)
+          expr: absent(DCGM_FI_DEV_GPU_UTIL) and absent(DCGM_FI_DEV_GPU_UTIL_RATIO)
           for: 10m
           labels:
             severity: warning
           annotations:
             summary: "No GPU metrics at all (simulated exporter down or not scraped yet)"
-            description: "DCGM_FI_DEV_GPU_UTIL has been absent for 10m."
+            description: "Neither DCGM_FI_DEV_GPU_UTIL (3.x names) nor DCGM_FI_DEV_GPU_UTIL_RATIO (4.9 names) has been present for 10m."
         - alert: GpuTemperatureHigh
-          expr: DCGM_FI_DEV_GPU_TEMP > 85
+          expr: DCGM_FI_DEV_GPU_TEMP > 85 or DCGM_FI_DEV_GPU_TEMP_CELSIUS > 85
           for: 5m
           labels:
             severity: warning
@@ -233,7 +242,7 @@ spec:
             summary: "GPU too hot on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
             description: "Temperature is {{ $value | printf \"%.1f\" }} C (> 85 C for 5m)."
         - alert: GpuTemperatureCritical
-          expr: DCGM_FI_DEV_GPU_TEMP > 92
+          expr: DCGM_FI_DEV_GPU_TEMP > 92 or DCGM_FI_DEV_GPU_TEMP_CELSIUS > 92
           for: 3m
           labels:
             severity: critical
@@ -241,7 +250,7 @@ spec:
             summary: "GPU thermal throttle imminent on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
             description: "Temperature is {{ $value | printf \"%.1f\" }} C."
         - alert: GpuPowerOverLimit
-          expr: DCGM_FI_DEV_POWER_USAGE > DCGM_FI_DEV_POWER_LIMIT
+          expr: DCGM_FI_DEV_POWER_USAGE > DCGM_FI_DEV_POWER_LIMIT or DCGM_FI_DEV_BOARD_POWER_WATTS > DCGM_FI_DEV_BOARD_POWER_LIMIT_REQUESTED_WATTS
           for: 5m
           labels:
             severity: warning
@@ -249,15 +258,15 @@ spec:
             summary: "GPU above power limit on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
             description: "Draw {{ $value | printf \"%.1f\" }} W exceeds the reported power limit."
         - alert: GpuClockThrottled
-          expr: DCGM_FI_DEV_SM_CLOCK < 1200
+          expr: DCGM_FI_DEV_SM_CLOCK < 1200 or DCGM_FI_DEV_SM_CLOCK_HERTZ < 1200000000
           for: 10m
           labels:
             severity: info
           annotations:
             summary: "SM clock low on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
-            description: "SM clock is {{ $value | printf \"%.0f\" }} MHz. Adjust the 1200 threshold to your fake MODEL_SM_CLOCK_MAX."
+            description: "SM clock is low for 10m (DCGM_FI_DEV_SM_CLOCK reports MHz, DCGM_FI_DEV_SM_CLOCK_HERTZ reports hertz - the thresholds are scaled to match). Adjust 1200 to your fake MODEL_SM_CLOCK_MAX."
         - alert: GpuMemoryNearFull
-          expr: DCGM_FI_DEV_FB_USED / DCGM_FI_DEV_FB_TOTAL > 0.95
+          expr: (DCGM_FI_DEV_FB_USED / DCGM_FI_DEV_FB_TOTAL > 0.95) or (DCGM_FI_DEV_FB_USED_BYTES / DCGM_FI_DEV_FB_CAPACITY_BYTES > 0.95)
           for: 10m
           labels:
             severity: warning
@@ -265,13 +274,13 @@ spec:
             summary: "GPU memory almost full on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
             description: "Used/framebuffer ratio is {{ $value | printf \"%.3f\" }}."
         - alert: GpuXidErrorPresent
-          expr: DCGM_FI_DEV_XID_ERRORS > 0
+          expr: DCGM_FI_DEV_XID_ERRORS > 0 or DCGM_FI_DEV_XID_ERROR > 0
           for: 2m
           labels:
             severity: critical
           annotations:
             summary: "XID {{ $value | printf \"%.0f\" }} on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
-            description: "A GPU XID error is being reported. See https://docs.nvidia.com/deploy/xid-errors/ for the code meaning."
+            description: "A GPU XID error is being reported. 4.9.0 renamed the field to the singular DCGM_FI_DEV_XID_ERROR, and NVIDIA's own docs say XID patterns match both spellings. See https://docs.nvidia.com/deploy/xid-errors/ for the code meaning."
         - alert: GpuUncorrectableEccDetected
           expr: increase(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[15m]) > 0
           for: 0m
@@ -289,7 +298,7 @@ spec:
             summary: "Row remap pending on {{ $labels.Hostname }} gpu {{ $labels.gpu }}"
             description: "A row remap has been pending for 15m (usually needs a GPU reset / drain)."
         - alert: GpuRowRemapFailure
-          expr: DCGM_FI_DEV_ROW_REMAP_FAILURE == 1
+          expr: DCGM_FI_DEV_ROW_REMAP_FAILURE == 1 or DCGM_FI_DEV_ROW_REMAP_FAILED == 1
           for: 5m
           labels:
             severity: critical
@@ -299,7 +308,7 @@ spec:
     - name: gpu-sim.nvlink
       rules:
         - alert: NvLinkCrcErrorsDetected
-          expr: increase(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL[10m]) > 10
+          expr: increase(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL[10m]) > 10 or increase(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL[10m]) > 10
           for: 0m
           labels:
             severity: warning
@@ -307,7 +316,7 @@ spec:
             summary: "NVLink CRC flit errors on {{ $labels.Hostname }} gpu {{ $labels.gpu }} link {{ $labels.link }}"
             description: "{{ $value | printf \"%.0f\" }} new CRC flit errors in 10m."
         - alert: NvLinkRecoveryDetected
-          expr: increase(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL[10m]) > 0
+          expr: increase(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL[10m]) > 0 or increase(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL[10m]) > 0
           for: 0m
           labels:
             severity: critical
@@ -324,9 +333,14 @@ spec:
             description: "Failed NVLink recovery typically means degraded bandwidth or a dead link."
         - alert: NvLinkTrafficDroppedToZero
           expr: |
-            sum by (Hostname, gpu) (rate(DCGM_FI_DEV_NVLINK_COUNT_TX_BYTES[5m])
-              + rate(DCGM_FI_DEV_NVLINK_COUNT_RX_BYTES[5m])) == 0
-            and on (Hostname, gpu) (DCGM_FI_DEV_GPU_UTIL > 50)
+            (
+              sum by (Hostname, gpu) (rate(DCGM_FI_DEV_NVLINK_COUNT_TX_BYTES[5m])
+                + rate(DCGM_FI_DEV_NVLINK_COUNT_RX_BYTES[5m])) == 0
+              or
+              sum by (Hostname, gpu) (rate(DCGM_FI_DEV_NVLINK_TX_BYTES_TOTAL[5m])
+                + rate(DCGM_FI_DEV_NVLINK_RX_BYTES_TOTAL[5m])) == 0
+            )
+            and on (Hostname, gpu) (DCGM_FI_DEV_GPU_UTIL > 50 or DCGM_FI_DEV_GPU_UTIL_RATIO > 0.5)
           for: 10m
           labels:
             severity: warning

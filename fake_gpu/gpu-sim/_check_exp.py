@@ -26,18 +26,45 @@ want('labels["gpu_uuid"] = self.uuid', "gpu_uuid alias")
 want('"DCGM_FI_DEV_NVLINK_TX_BYTES_TOTAL"', "4.x nvlink tx total name")
 want('"DCGM_FI_PROF_NVLINK_TX_BYTES"', "4.x nvlink prof tx name")
 
-# every name in the catalog must be emitted, or exposition silently drops it
-catalog = set(re.findall(r'^\s+\("(DCGM_[A-Z0-9_]+|GPU_SIM_INFO)", "(?:gauge|counter)"', text, re.M))
-emitted = set(re.findall(r'emit\("(DCGM_[A-Z0-9_]+|GPU_SIM_INFO)"', text))
-emitted |= {"DCGM_EXP_XID_ERRORS_TOTAL", "DCGM_EXP_CLOCK_EVENTS_TOTAL"}
-missing = sorted(catalog - emitted)
+# Every catalogued family must actually be emitted, or exposition silently drops it.
+# Checked dynamically now that names are generated in loops (the 3.x/4.9 alias tables and
+# the per-lane NVLink rows), so a regex over the source can no longer see them.
+want("RENAMES_49", "4.9 alias table")
+want('"DCGM_FI_DEV_GPU_UTIL_RATIO"', "4.9 gpu util alias")
+want('"DCGM_FI_DEV_BOARD_POWER_WATTS"', "4.9 power alias")
+want('"DCGM_FI_DEV_GPU_TEMP_CELSIUS"', "4.9 temperature alias")
+want('"DCGM_FI_SYSTEM_DRIVER_VERSION"', "4.9 driver version host row")
+want('"DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND"', "4.9 nvlink aggregate throughput")
+want('"DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL"', "4.9 nvlink crc flit alias")
+
+sys.path.insert(0, HERE)
+import gpu_metrics_sim as g
+
+samples = g.Cluster().collect()
+emitted = set(samples)
+catalog = set(g.METRIC_ORDER)
+links = len(g.Cluster().gpus[0].nvlink)
+
+
+def lane_index(name):
+    match = re.search(r"_L(\d+)_", name)
+    return int(match.group(1)) if match else None
+
+
+# ..._L<n>_... families are only emitted for the links the simulator actually fakes.
+expected = {n for n in catalog if lane_index(n) is None or lane_index(n) < links}
+# Event-driven families carry a series only after the event has actually happened
+# (emit_events skips empty event maps), exactly like the exporter's own counters.
+event_driven = {"DCGM_EXP_XID_ERRORS_TOTAL", "DCGM_EXP_CLOCK_EVENTS_TOTAL"}
+missing = sorted(expected - emitted - event_driven)
 extra = sorted(emitted - catalog)
 if missing:
     fails.append("in catalog but never emitted: %s" % ", ".join(missing))
 if extra:
     fails.append("emitted but not in catalog: %s" % ", ".join(extra))
 
-print("catalog families: %d" % len(catalog))
+print("catalog families: %d (faked nvlink links: %d)" % (len(catalog), links))
+print("families with series: %d" % len(emitted))
 print("event label values: %s" % ("ok" if "EVENT_LABELS" in text else "missing"))
 if fails:
     for line in fails:

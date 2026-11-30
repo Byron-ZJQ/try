@@ -1,0 +1,124 @@
+# gpu-sim/newnames-counters.csv
+#
+# 这一份是 **dcgm-exporter 4.9.0 自己那代的名字**（DCGM 4.7+ 新命名），
+# 和同目录 oldnames-counters.csv（3.x 旧名）二选一喂给 exporter：
+#   - 手写 daemonset：把这份的内容放进 ConfigMap 的 default-counters.csv，
+#     用 subPath 挂到 /etc/dcgm-exporter/default-counters.csv（见 dcgm-exporter-fake-daemonset.yaml）
+#   - 官方 chart：放进 release 的 <name>-metrics ConfigMap 的 metrics key（chart 挂成目录
+#     /etc/dcgm-exporter/chart/metrics/default-counters.csv，且 chart 禁止 subPath）
+#   - 或者 config v2：config.metrics[].file 指到某个 CSV，或 config.metrics[].fields[] 内联
+#     （官方 etc/config.yaml 原文样例用的字段名就是 DCGM_FI_DEV_GPU_TEMP_CELSIUS）
+#
+# 这一份里的**每一个字段名都有官方原文出处**（不掺猜测）：
+#   [4.9-CSV] = 4.9.0 的 etc/default-counters.csv 里的 ACTIVE 行（连 help 文本一起逐字抄的）
+#   [夹具]    = 仓库自带测试夹具里的逐字行（tests/host/testdata/dcp-counters.csv 整文件、
+#               tests/host/testdata/latest-value-batching-counters.csv 的可见段）
+#   [对称]    = 按同一族的命名规则推出来的，**未逐字核实**，行首已标 "# "，确认后再打开
+# help 文本本身不是官方判定的对象（官方那个静态测试只按正则检查字段名），照抄或用你自己的话都行；
+# 它会变成 Prometheus 的 # HELP 注释，Grafana 面板说明可以直接用。
+#
+# ★ 单位变了，不是单纯改名（官方 internal/pkg/transformation/const.go 注释原文：
+#   "Deprecated names stay supported for custom collector files.
+#    GPU utilization: the deprecated field reports a percent, the current field a ratio.
+#    Framebuffer used: the deprecated field reports MiB, the current field bytes."）
+#   利用率  %            ->  0..1 的 ratio        （面板别混用，差 100 倍）
+#   频率    MHz          ->  Hz                   （差 1e6 倍）
+#   显存    MiB/MB       ->  bytes                （差约 1e6 倍）
+#   温度/功率单位不变，只是名字加了单位后缀。
+# 官方还有一层换算表（internal/pkg/signalcatalog/types.go 里的 percent-to-ratio、
+# megahertz-to-hertz、mebibytes-to-bytes 之类），所以新名字的含义是明确的。
+#
+# 万一某个名字在你实际装到的版本里不被认：pod 会启动即退出并点名那个 field；
+# 把那一行行首加 "# " 注释掉即可，或用官方逃生阀 --disable-startup-validate
+# （etc/config.yaml 的 "Flags with no key in this file" 段原文列了它）。
+
+# Format
+# If line starts with a '#' it is considered a comment
+# DCGM FIELD, Prometheus metric type, help message
+
+# Clocks                                                   [4.9-CSV]
+DCGM_FI_DEV_SM_CLOCK_HERTZ, gauge, SM clock frequency in hertz.
+DCGM_FI_DEV_MEMORY_CLOCK_HERTZ, gauge, Memory clock frequency in hertz.
+
+# Temperature                                              [4.9-CSV]
+DCGM_FI_DEV_MEMORY_TEMP_CELSIUS, gauge, Memory temperature (in C).
+DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, GPU temperature (in C).
+
+# Power                                                    [4.9-CSV]
+DCGM_FI_DEV_BOARD_POWER_WATTS, gauge, Power draw (in W).
+DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL, counter, GPU energy consumed since the driver was reloaded in joules.
+
+# PCIE                                                     [4.9-CSV]
+DCGM_FI_DEV_PCIE_REPLAY_TOTAL, counter, Total number of PCIe retries.
+# 这两行在 4.9.0 的 CSV 里仍是 ACTIVE 行（逗号后确实是多个空格，照抄）[4.9-CSV]
+DCGM_FI_PROF_PCIE_TX_BYTES,      gauge, The rate of data transmitted over the PCIe bus - including both protocol headers and data payloads - in bytes per second.
+DCGM_FI_PROF_PCIE_RX_BYTES,      gauge, The rate of data received over the PCIe bus - including both protocol headers and data payloads - in bytes per second.
+
+# Utilization（ratio，不是百分数）                          [4.9-CSV]
+DCGM_FI_DEV_GPU_UTIL_RATIO, gauge, GPU utilization as a ratio.
+DCGM_FI_DEV_MEMORY_UTIL_RATIO, gauge, Memory utilization as a ratio.
+DCGM_FI_DEV_ENC_UTIL_RATIO, gauge, Encoder utilization as a ratio.
+DCGM_FI_DEV_DEC_UTIL_RATIO, gauge, Decoder utilization as a ratio.
+
+# Errors                                                   [4.9-CSV]（XID 是单数！）
+DCGM_FI_DEV_XID_ERROR, gauge, Value of the last XID error encountered.
+
+# Memory usage（bytes）                                     [4.9-CSV]
+DCGM_FI_DEV_FB_CAPACITY_BYTES, gauge, Total framebuffer capacity in bytes.
+DCGM_FI_DEV_FB_FREE_BYTES, gauge, Free framebuffer memory in bytes.
+DCGM_FI_DEV_FB_USED_BYTES, gauge, Used framebuffer memory in bytes.
+DCGM_FI_DEV_FB_RESERVED_BYTES, gauge, Reserved framebuffer memory in bytes.
+
+# ECC —— 4.9.0 的默认 CSV 里 **没有任何 ACTIVE 的 ECC 行**，只有注释行。
+# 前两行是上游注释行逐字；后两行按同族命名推出 [对称]，未逐字核实。
+# DCGM_FI_DEV_ECC_SBE_VOL_TOTAL, counter, Total number of single-bit volatile ECC errors.
+# DCGM_FI_DEV_ECC_DBE_AGG_TOTAL, counter, Total number of double-bit persistent ECC errors.
+# DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Total number of double-bit volatile ECC errors.
+# DCGM_FI_DEV_ECC_SBE_AGG_TOTAL, counter, Total number of single-bit persistent ECC errors.
+
+# NVLink                                                   [4.9-CSV]
+DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND, gauge, Total NVLink throughput across all lanes in bytes per second.
+# 下面四条的 4.9 写法是 **去掉 COUNT**（逐字见 tests/host/testdata/latest-value-batching-counters.csv）。
+# 真实 DCGM 把链路错误计数加总成一个数，没有逐链路 label；逐链路写法是 ..._L<n>_TOTAL（同夹具里
+# 只亲眼见到 CRC_FLIT 的逐链路变体 L0..L13）。
+# DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL, counter, Total number of NVLink CRC flit errors.
+# DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL, counter, Total number of NVLink CRC data errors.
+# DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL, counter, Total number of NVLink replay errors.
+# DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL, counter, Total number of NVLink recovery errors.
+# 老的 DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL(字段 id 449) 的新写法 = 下面这个 [夹具]
+# DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL, counter, Total NVLink bandwidth counters for all lanes.
+
+# vGPU License status（这一行新旧同名）                      [4.9-CSV]
+DCGM_FI_DEV_VGPU_LICENSE_STATUS, gauge, vGPU License status
+
+# Remapped rows（三个都改名了；help 结尾没有句号，原文如此）  [4.9-CSV]
+DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL, counter, Number of remapped rows for uncorrectable errors
+DCGM_FI_DEV_ROW_REMAP_CORRECTABLE_TOTAL, counter, Number of remapped rows for correctable errors
+DCGM_FI_DEV_ROW_REMAP_FAILED, gauge, Whether remapping of rows has failed
+# PENDING 这一条新旧同名 [夹具]
+# DCGM_FI_DEV_ROW_REMAP_PENDING, gauge, Whether remapping of rows is pending on the GPU.
+
+# Profiling（ratio 类都改名了；PCIE 那两行上面已经给了）      [4.9-CSV]
+DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO, gauge, Ratio of time the graphics engine is active.
+DCGM_FI_PROF_TENSOR_UTIL_RATIO, gauge, Ratio of cycles the tensor (HMMA) pipe is active.
+DCGM_FI_PROF_DRAM_UTIL_RATIO, gauge, Ratio of cycles the device memory interface is active sending or receiving data.
+
+# Static configuration information. These appear as labels on the other metrics
+# 4.9.0 把 DCGM_FI_DRIVER_VERSION 换成了新的 DCGM_FI_SYSTEM_* 命名空间 [4.9-CSV]
+DCGM_FI_SYSTEM_DRIVER_VERSION, label, Driver Version
+# 旧名在同仓库的夹具里仍是合法行（tests/host/testdata/dcp-counters.csv 整文件）[夹具]
+# DCGM_FI_DRIVER_VERSION, label, Driver Version
+
+# 这几条是 4.9.0 提供但默认关闭的，名字有出处，按需打开：
+#   风扇：DCGM_FI_DEV_FAN_SPEED_RATIO（ratio，不是百分比）[4.9-CSV 注释行原文 help: "Fan speed as a ratio of its maximum speed."]
+#   P-state：DCGM_FI_DEV_GPU_PSTATE（gauge，原文 help "Performance state from 0 (highest) to 15."）[4.9-CSV 注释行]
+#   BAR1：DCGM_FI_DEV_BAR1_{CAPACITY,USED,FREE}_BYTES（4.9 注释行）[4.9-CSV]
+#   功耗上限：DCGM_FI_DEV_BOARD_POWER_LIMIT_{REQUESTED,ENFORCED}_WATTS [4.9-CSV 注释行]
+#   节流原因：DCGM_FI_DEV_GPU_*_THROTTLE_SECONDS_TOTAL（8 个）[4.9-CSV 注释行]
+#   exporter 自有计数器（不是 DCGM field，编号从 9001 起）：
+#     DCGM_EXP_XID_ERRORS_COUNT / DCGM_EXP_CLOCK_EVENTS_COUNT（窗口内计数，
+#       窗口 = --xid-count-window-size / --clock-events-window-size）
+#     DCGM_EXP_XID_ERRORS_TOTAL / DCGM_EXP_CLOCK_EVENTS_TOTAL（自计数器上次清零）
+#     DCGM_EXP_GPU_HEALTH_STATUS / DCGM_EXP_SYSTEM_HEALTH_STATUS / DCGM_EXP_P2P_STATUS
+#     DCGM_EXP_FIELD_POLICY_{ENABLED,CURRENT_VALUE,THRESHOLD,VIOLATION_COUNT,LAST_TRIGGER_TIMESTAMP_SECONDS}
+#   —— 这些在 4.9.0 的默认 CSV 里全是注释状态，要监控 XID 事件次数/健康状态就把对应行打开。

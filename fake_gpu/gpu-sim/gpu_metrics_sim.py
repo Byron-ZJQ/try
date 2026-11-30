@@ -145,6 +145,7 @@ BASE_LABELS = {
     "UUID": "",  # filled per GPU
     "gpu": "",   # filled per GPU
     "DCGM_FI_DRIVER_VERSION": DRIVER_VERSION,
+    "DCGM_FI_SYSTEM_DRIVER_VERSION": DRIVER_VERSION,
     "modelName": MODEL_NAME,
     "DCGM_FI_DEV_GPU_NAME": MODEL_NAME,
     "NamespaceName": FAKE_CONSUMER_NAMESPACE,
@@ -239,9 +240,99 @@ NVLINK_METRICS = [
     ("DCGM_FI_PROF_NVLINK_RX_BYTES", "gauge", "NVLink receive bytes per second"),
 ]
 
-METRIC_TYPES = dict((name, typ) for name, typ, _ in METRICS + NVLINK_METRICS)
-METRIC_HELP = dict((name, help_text) for name, _, help_text in METRICS + NVLINK_METRICS)
-METRIC_ORDER = [name for name, _, _ in METRICS + NVLINK_METRICS]
+# Same values under the DCGM 4.7 / dcgm-exporter 4.9.0 names. In the 4.9.0 release
+# the whole default CSV was renamed to unit-suffixed names (verified line by line
+# from the 4.9.0 release commit's diff of etc/default-counters.csv):
+#   GPU_UTIL -> GPU_UTIL_RATIO          (percent  -> ratio,   x0.01)
+#   SM_CLOCK -> SM_CLOCK_HERTZ          (MHz      -> hertz,   x1e6)
+#   FB_USED  -> FB_USED_BYTES           (MiB      -> bytes,   x1048576)
+#   GPU_TEMP -> GPU_TEMP_CELSIUS        (unit already C, x1)
+#   XID_ERRORS -> XID_ERROR             (singular; the chart's own README says the
+#                                        alert patterns match BOTH spellings)
+# The code-level names of these conversions are in internal/pkg/signalcatalog/types.go:
+#   ConversionPercentToRatio "percent-to-ratio", ConversionMegahertzToHertz
+#   "megahertz-to-hertz", ConversionMebibytesToBytes "mebibytes-to-bytes",
+#   ConversionIdentity "identity".
+# help text below is copied verbatim from 4.9.0's etc/default-counters.csv unless the
+# row is commented out there, in which case the name is still valid but the help is ours.
+METRICS_49 = [
+    ("DCGM_FI_DEV_GPU_UTIL_RATIO", "gauge", "GPU utilization as a ratio."),
+    ("DCGM_FI_DEV_MEMORY_UTIL_RATIO", "gauge", "Memory utilization as a ratio."),
+    ("DCGM_FI_DEV_ENC_UTIL_RATIO", "gauge", "Encoder utilization as a ratio."),
+    ("DCGM_FI_DEV_DEC_UTIL_RATIO", "gauge", "Decoder utilization as a ratio."),
+    ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", "gauge", "GPU temperature (in C)."),
+    ("DCGM_FI_DEV_MEMORY_TEMP_CELSIUS", "gauge", "Memory temperature (in C)."),
+    ("DCGM_FI_DEV_BOARD_POWER_WATTS", "gauge", "Power draw (in W)."),
+    ("DCGM_FI_DEV_BOARD_POWER_LIMIT_REQUESTED_WATTS", "gauge", "Configured board power limit (in W)."),
+    ("DCGM_FI_DEV_SM_CLOCK_HERTZ", "gauge", "SM clock frequency in hertz."),
+    ("DCGM_FI_DEV_MEMORY_CLOCK_HERTZ", "gauge", "Memory clock frequency in hertz."),
+    ("DCGM_FI_DEV_FAN_SPEED_RATIO", "gauge", "Fan speed as a ratio of its maximum speed."),
+    ("DCGM_FI_DEV_FB_CAPACITY_BYTES", "gauge", "Total framebuffer capacity in bytes."),
+    ("DCGM_FI_DEV_FB_FREE_BYTES", "gauge", "Free framebuffer memory in bytes."),
+    ("DCGM_FI_DEV_FB_USED_BYTES", "gauge", "Used framebuffer memory in bytes."),
+    ("DCGM_FI_DEV_BAR1_CAPACITY_BYTES", "gauge", "BAR1 total capacity in bytes (simulated help text)."),
+    ("DCGM_FI_DEV_BAR1_USED_BYTES", "gauge", "BAR1 used in bytes (simulated help text)."),
+    ("DCGM_FI_DEV_BAR1_FREE_BYTES", "gauge", "BAR1 free in bytes (simulated help text)."),
+    ("DCGM_FI_DEV_XID_ERROR", "gauge", "Value of the last XID error encountered."),
+    ("DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL", "counter", "Number of remapped rows for uncorrectable errors"),
+    ("DCGM_FI_DEV_ROW_REMAP_CORRECTABLE_TOTAL", "counter", "Number of remapped rows for correctable errors"),
+    ("DCGM_FI_DEV_ROW_REMAP_FAILED", "gauge", "Whether remapping of rows has failed"),
+    ("DCGM_FI_DEV_PCIE_REPLAY_TOTAL", "counter", "Total number of PCIe retries."),
+    # 4.9.0 renamed the static driver row into the DCGM_FI_SYSTEM_* namespace and spells it
+    # "label" in its CSV (labels are attached to the other metrics). We have no other
+    # host-scoped family to hang it on, so it is exposed here as a valueless host gauge;
+    # the same information is available as the DCGM_VERSION label on every host-level series.
+    ("DCGM_FI_SYSTEM_DRIVER_VERSION", "gauge", "Driver Version"),
+]
+
+# name, source 3.x family, scale factor
+RENAMES_49 = [
+    ("DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_UTIL", 0.01),
+    ("DCGM_FI_DEV_MEMORY_UTIL_RATIO", "DCGM_FI_DEV_MEM_COPY_UTIL", 0.01),
+    ("DCGM_FI_DEV_ENC_UTIL_RATIO", "DCGM_FI_DEV_ENC_UTIL", 0.01),
+    ("DCGM_FI_DEV_DEC_UTIL_RATIO", "DCGM_FI_DEV_DEC_UTIL", 0.01),
+    ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", "DCGM_FI_DEV_GPU_TEMP", 1.0),
+    ("DCGM_FI_DEV_MEMORY_TEMP_CELSIUS", "DCGM_FI_DEV_MEMORY_TEMP", 1.0),
+    ("DCGM_FI_DEV_BOARD_POWER_WATTS", "DCGM_FI_DEV_POWER_USAGE", 1.0),
+    ("DCGM_FI_DEV_BOARD_POWER_LIMIT_REQUESTED_WATTS", "DCGM_FI_DEV_POWER_LIMIT", 1.0),
+    ("DCGM_FI_DEV_SM_CLOCK_HERTZ", "DCGM_FI_DEV_SM_CLOCK", 1.0e6),
+    ("DCGM_FI_DEV_MEMORY_CLOCK_HERTZ", "DCGM_FI_DEV_MEM_CLOCK", 1.0e6),
+    ("DCGM_FI_DEV_FAN_SPEED_RATIO", "DCGM_FI_DEV_FAN_SPEED", 0.01),
+    ("DCGM_FI_DEV_FB_CAPACITY_BYTES", "DCGM_FI_DEV_FB_TOTAL", 1048576.0),
+    ("DCGM_FI_DEV_FB_FREE_BYTES", "DCGM_FI_DEV_FB_FREE", 1048576.0),
+    ("DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_FB_USED", 1048576.0),
+    ("DCGM_FI_DEV_BAR1_CAPACITY_BYTES", "DCGM_FI_DEV_BAR1_TOTAL", 1048576.0),
+    ("DCGM_FI_DEV_BAR1_USED_BYTES", "DCGM_FI_DEV_BAR1_USED", 1048576.0),
+    ("DCGM_FI_DEV_BAR1_FREE_BYTES", "DCGM_FI_DEV_BAR1_FREE", 1048576.0),
+    ("DCGM_FI_DEV_XID_ERROR", "DCGM_FI_DEV_XID_ERRORS", 1.0),
+    ("DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL", "DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS", 1.0),
+    ("DCGM_FI_DEV_ROW_REMAP_CORRECTABLE_TOTAL", "DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS", 1.0),
+    ("DCGM_FI_DEV_ROW_REMAP_FAILED", "DCGM_FI_DEV_ROW_REMAP_FAILURE", 1.0),
+    ("DCGM_FI_DEV_PCIE_REPLAY_TOTAL", "DCGM_FI_DEV_PCIE_REPLAY_COUNTER", 1.0),
+]
+
+NVLINK_METRICS_49 = [
+    ("DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND", "gauge",
+     "Total NVLink throughput across all lanes in bytes per second."),
+    # 4.9.0 drops COUNT from these names (verbatim in
+    # tests/host/testdata/latest-value-batching-counters.csv).
+    ("DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL", "counter", "Total number of NVLink CRC flit errors."),
+    ("DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL", "counter", "Total number of NVLink CRC data errors."),
+    ("DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL", "counter", "Total number of NVLink replay errors."),
+    ("DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL", "counter", "Total number of NVLink recovery errors."),
+]
+# 4.9.0 still spells individual lanes inside the metric name (rows 113-130 of its
+# default-counters.csv, all commented out): DCGM_FI_DEV_NVLINK_THROUGHPUT_L<n>_BYTES_PER_SECOND.
+NVLINK_METRICS_49 += [
+    ("DCGM_FI_DEV_NVLINK_THROUGHPUT_L%d_BYTES_PER_SECOND" % n, "gauge",
+     "NVLink lane %d throughput in bytes per second." % n)
+    for n in range(18)
+]
+
+CATALOG = METRICS + METRICS_49 + NVLINK_METRICS + NVLINK_METRICS_49
+METRIC_TYPES = dict((name, typ) for name, typ, _ in CATALOG)
+METRIC_HELP = dict((name, help_text) for name, _, help_text in CATALOG)
+METRIC_ORDER = [name for name, _, _ in CATALOG]
 
 XID_CODES = (63, 64, 48, 79, 94, 95, 13)
 
@@ -478,33 +569,44 @@ class Cluster(object):
 
         for gpu in self.gpus:
             labels = gpu.labels()
-            emit("DCGM_FI_DEV_GPU_UTIL", labels, gpu.util)
-            emit("DCGM_FI_DEV_MEM_COPY_UTIL", labels, gpu.mem_copy_util)
-            emit("DCGM_FI_DEV_ENC_UTIL", labels, gpu.enc_util)
-            emit("DCGM_FI_DEV_DEC_UTIL", labels, gpu.dec_util)
-            emit("DCGM_FI_DEV_GPU_TEMP", labels, gpu.gpu_temp)
-            emit("DCGM_FI_DEV_MEMORY_TEMP", labels, gpu.mem_temp)
-            emit("DCGM_FI_DEV_POWER_USAGE", labels, gpu.power)
-            emit("DCGM_FI_DEV_POWER_LIMIT", labels, MODEL_POWER_LIMIT_W)
-            emit("DCGM_FI_DEV_SM_CLOCK", labels, gpu.sm_clock)
-            emit("DCGM_FI_DEV_MEM_CLOCK", labels, gpu.mem_clock)
-            emit("DCGM_FI_DEV_FAN_SPEED", labels, gpu.fan)
-            emit("DCGM_FI_DEV_FB_TOTAL", labels, MODEL_FB_TOTAL_MIB)
-            emit("DCGM_FI_DEV_FB_USED", labels, gpu.fb_used)
-            emit("DCGM_FI_DEV_FB_FREE", labels, max(0.0, MODEL_FB_TOTAL_MIB - gpu.fb_used))
-            emit("DCGM_FI_DEV_BAR1_TOTAL", labels, MODEL_BAR1_TOTAL_MIB)
-            emit("DCGM_FI_DEV_BAR1_USED", labels, gpu.bar1_used)
-            emit("DCGM_FI_DEV_BAR1_FREE", labels, max(0.0, MODEL_BAR1_TOTAL_MIB - gpu.bar1_used))
-            emit("DCGM_FI_DEV_XID_ERRORS", labels, gpu.xid)
-            emit("DCGM_FI_DEV_ECC_SBE_VOL_TOTAL", labels, gpu.ecc_sbe_vol)
-            emit("DCGM_FI_DEV_ECC_DBE_VOL_TOTAL", labels, gpu.ecc_dbe_vol)
-            emit("DCGM_FI_DEV_ECC_SBE_AGG_TOTAL", labels, gpu.ecc_sbe_agg)
-            emit("DCGM_FI_DEV_ECC_DBE_AGG_TOTAL", labels, gpu.ecc_dbe_agg)
-            emit("DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS", labels, gpu.correctable_rows)
-            emit("DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS", labels, gpu.uncorrectable_rows)
-            emit("DCGM_FI_DEV_ROW_REMAP_PENDING", labels, gpu.remap_pending)
-            emit("DCGM_FI_DEV_ROW_REMAP_FAILURE", labels, gpu.remap_failure)
-            emit("DCGM_FI_DEV_PCIE_REPLAY_COUNTER", labels, gpu.pcie_replay)
+            values3x = [
+                ("DCGM_FI_DEV_GPU_UTIL", gpu.util),
+                ("DCGM_FI_DEV_MEM_COPY_UTIL", gpu.mem_copy_util),
+                ("DCGM_FI_DEV_ENC_UTIL", gpu.enc_util),
+                ("DCGM_FI_DEV_DEC_UTIL", gpu.dec_util),
+                ("DCGM_FI_DEV_GPU_TEMP", gpu.gpu_temp),
+                ("DCGM_FI_DEV_MEMORY_TEMP", gpu.mem_temp),
+                ("DCGM_FI_DEV_POWER_USAGE", gpu.power),
+                ("DCGM_FI_DEV_POWER_LIMIT", MODEL_POWER_LIMIT_W),
+                ("DCGM_FI_DEV_SM_CLOCK", gpu.sm_clock),
+                ("DCGM_FI_DEV_MEM_CLOCK", gpu.mem_clock),
+                ("DCGM_FI_DEV_FAN_SPEED", gpu.fan),
+                ("DCGM_FI_DEV_FB_TOTAL", MODEL_FB_TOTAL_MIB),
+                ("DCGM_FI_DEV_FB_USED", gpu.fb_used),
+                ("DCGM_FI_DEV_FB_FREE", max(0.0, MODEL_FB_TOTAL_MIB - gpu.fb_used)),
+                ("DCGM_FI_DEV_BAR1_TOTAL", MODEL_BAR1_TOTAL_MIB),
+                ("DCGM_FI_DEV_BAR1_USED", gpu.bar1_used),
+                ("DCGM_FI_DEV_BAR1_FREE", max(0.0, MODEL_BAR1_TOTAL_MIB - gpu.bar1_used)),
+                ("DCGM_FI_DEV_XID_ERRORS", gpu.xid),
+                ("DCGM_FI_DEV_ECC_SBE_VOL_TOTAL", gpu.ecc_sbe_vol),
+                ("DCGM_FI_DEV_ECC_DBE_VOL_TOTAL", gpu.ecc_dbe_vol),
+                ("DCGM_FI_DEV_ECC_SBE_AGG_TOTAL", gpu.ecc_sbe_agg),
+                ("DCGM_FI_DEV_ECC_DBE_AGG_TOTAL", gpu.ecc_dbe_agg),
+                ("DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS", gpu.correctable_rows),
+                ("DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS", gpu.uncorrectable_rows),
+                ("DCGM_FI_DEV_ROW_REMAP_PENDING", gpu.remap_pending),
+                ("DCGM_FI_DEV_ROW_REMAP_FAILURE", gpu.remap_failure),
+                ("DCGM_FI_DEV_PCIE_REPLAY_COUNTER", gpu.pcie_replay),
+            ]
+            for name, value in values3x:
+                emit(name, labels, value)
+            # Same numbers under the 4.9-generation names, so one simulator feeds both
+            # the 3.x-name dashboards and NVIDIA's current dashboard
+            # (grafana/dcgm-exporter-dashboard.json @4.9.0 queries
+            # DCGM_FI_DEV_GPU_TEMP_CELSIUS / DCGM_FI_DEV_FB_USED_BYTES).
+            values3x = dict(values3x)
+            for new, old, scale in RENAMES_49:
+                emit(new, labels, values3x[old] * scale)
 
             for index, link in enumerate(gpu.nvlink):
                 link_labels = dict(labels)
@@ -529,6 +631,34 @@ class Cluster(object):
                 emit("DCGM_FI_PROF_NVLINK_TX_BYTES", link_labels, link["tx_rate"])
                 emit("DCGM_FI_PROF_NVLINK_RX_BYTES", link_labels, link["rx_rate"])
 
+            # 4.9-generation NVLink spellings of the same numbers. Evidence:
+            #   DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND = the only ACTIVE NVLink
+            #     row in 4.9.0's default-counters.csv (row 112, "Total NVLink throughput
+            #     across all lanes in bytes per second.");
+            #   DCGM_FI_DEV_NVLINK_{CRC_FLIT,CRC_DATA,REPLAY,RECOVERY}_ERROR_TOTAL and
+            #     DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL appear verbatim (COUNT dropped) in
+            #     tests/host/testdata/latest-value-batching-counters.csv;
+            #   per-lane throughput is spelled inside the metric name in 4.9.0
+            #     (DCGM_FI_DEV_NVLINK_THROUGHPUT_L<n>_BYTES_PER_SECOND, rows 113-130,
+            #     commented out) and per-lane error counters as
+            #     DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_L<n>_TOTAL in the same fixture.
+            # MB/s -> bytes/s is x1e6.
+            if gpu.nvlink:
+                emit("DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND", labels,
+                     sum(l["bw"] for l in gpu.nvlink) * 1.0e6)
+                emit("DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL", labels,
+                     sum(l["crc_flit"] for l in gpu.nvlink))
+                emit("DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL", labels,
+                     sum(l["crc_data"] for l in gpu.nvlink))
+                emit("DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL", labels,
+                     sum(l["replay"] for l in gpu.nvlink))
+                emit("DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL", labels,
+                     sum(l["recovery"] for l in gpu.nvlink))
+                for index, link in enumerate(gpu.nvlink):
+                    if index < 18:
+                        emit("DCGM_FI_DEV_NVLINK_THROUGHPUT_L%d_BYTES_PER_SECOND" % index,
+                             labels, link["bw"] * 1.0e6)
+
         for gpu in self.gpus:
             labels = gpu.labels()
             emit("DCGM_EXP_XID_ERRORS_COUNT", labels, gpu.xid_window)
@@ -544,6 +674,9 @@ class Cluster(object):
                                   simulated="true", gpu_count=str(len(self.gpus)),
                                   nvlink_links=str(NVLINK_LINKS)), 1)
         emit("DCGM_FI_DRIVER_VERSION", dict(host_labels, DriverVersion=DRIVER_VERSION, DCGM_VERSION=DCGM_VERSION), 1)
+        # 4.9.0 deleted DCGM_FI_DRIVER_VERSION from its default CSV and shipped
+        # DCGM_FI_SYSTEM_DRIVER_VERSION instead (new DCGM_FI_SYSTEM_* namespace).
+        emit("DCGM_FI_SYSTEM_DRIVER_VERSION", dict(host_labels, DriverVersion=DRIVER_VERSION, DCGM_VERSION=DCGM_VERSION), 1)
         return samples
 
     def exposition(self):
