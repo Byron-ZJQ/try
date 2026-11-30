@@ -12,9 +12,10 @@
 | [dashboard.json](dashboard.json) | Grafana 面板（19 个 panel，3 个变量：datasource / node / gpu） |
 | [dcgm-exporter-fake-values.yaml](dcgm-exporter-fake-values.yaml) | 路线 1（官方 dcgm-exporter 的 fake-GPU）的 Helm values，只写了核实存在的 key（见第 11 节） |
 | [dcgm-exporter-fake-daemonset.yaml](dcgm-exporter-fake-daemonset.yaml) | 路线 1 的**不用 Helm**版本：从官方 `deployment/examples/dcgm-exporter.yaml` 抄来，只改 6 处，自带旧名 CSV 的 ConfigMap + Service + ServiceMonitor |
+| [gpu-operator-clusterpolicy.yaml](gpu-operator-clusterpolicy.yaml) | **GPU Operator 路线**：一份可直接 `kubectl apply` 的 ClusterPolicy（`env-only` 的 fake 开关 + `dcgm.enabled: true` 的 NVML 注入位 + 关掉无 GPU 节点上跑不动的组件），外加把 initContainer 门槛造假的 preflight DaemonSet 和 A–E 五条绕法（见第三轮补充） |
 | [oldnames-counters.csv](oldnames-counters.csv) | 3.x 时代的默认指标清单（逐字抄自上游），用来让 4.9.0 继续吐旧名、好复用本目录的面板和告警 |
 | [newnames-counters.csv](newnames-counters.csv) | 4.9.0 自己那代（DCGM 4.7 新命名）的指标清单，逐字带出处标注 + 单位变化提醒；和上一行二选一。**注意单位不是只改名**（利用率 %→ratio、频率 MHz→Hz、显存 MiB→bytes），面板要跟 exporter 同一代 |
-| [_smoke.py](_smoke.py), [_e2e.py](_e2e.py), [_alias_check.py](_alias_check.py), [_check_dash.py](_check_dash.py), [_check_yaml.py](_check_yaml.py), [_check_fakedm.py](_check_fakedm.py), [_check_exp.py](_check_exp.py), [_check_values.py](_check_values.py), [_csv_check.py](_csv_check.py), [_probe_env.py](_probe_env.py), [_probe_events.py](_probe_events.py), [_dbg.py](_dbg.py) | 本机自测/结构校验脚本（可选，不属于部署内容；跑法见第 0 节）。`_check_values.py` 会把 values 里注释掉的示例剥掉 `#` 再解析一遍，示例写错缩进会被抓；`_csv_check.py` 会比对两份 CSV 的名字/类型/单位并列出只对真实 exporter 有意义的行 |
+| [_smoke.py](_smoke.py), [_e2e.py](_e2e.py), [_alias_check.py](_alias_check.py), [_check_dash.py](_check_dash.py), [_check_yaml.py](_check_yaml.py), [_check_fakedm.py](_check_fakedm.py), [_check_exp.py](_check_exp.py), [_check_values.py](_check_values.py), [_check_cp.py](_check_cp.py), [_check_readme.py](_check_readme.py), [_csv_check.py](_csv_check.py), [_probe_env.py](_probe_env.py), [_probe_events.py](_probe_events.py), [_dbg.py](_dbg.py) | 本机自测/结构校验脚本（可选，不属于部署内容；跑法见第 0 节）。`_check_values.py` 会把 values 里注释掉的示例剥掉 `#` 再解析一遍，示例写错缩进会被抓；`_check_cp.py` 守 GPU Operator 那份 CR（顶层字段名必须落在 CRD 核实过的集合里、fake 开关必须是唯一活着的 env、ConfigMap 里每个指标名都要在 newnames CSV 里有 ACTIVE 出处、preflight 必须和 asset 的 initContainer 逐字同视角）；`_csv_check.py` 会比对两份 CSV 的名字/类型/单位并列出只对真实 exporter 有意义的行；`_check_readme.py` 管 README 自己：代码块必须闭合、开启的围栏要带语言标签、每张表格每行的列数都要和表头一致（GFM 会把超出表头的单元格直接丢掉，本轮就靠它抓到 6 行的“出处”列被吞），单元格里出现的竖线必须是转义过的 |
 
 ---
 
@@ -132,6 +133,16 @@ Invoke-WebRequest http://127.0.0.1:9101/metrics -UseBasicParsing | Select -Expan
 ```bash
 SIM_EVENTS=true XID_PROB=0.3 NVLINK_ERR_PROB=0.2 INTERVAL=5 python3 gpu_metrics_sim.py
 ```
+
+结构校验（不联网、不动集群，只读本地文件；每个脚本都以 `RESULT: ALL OK` 收尾，出现 `RESULT: n FAILING` 就是这份交付里有东西改坏了）：
+
+```bash
+for s in _check_yaml _check_fakedm _check_exp _check_values _check_cp _check_readme _csv_check _alias_check _check_dash; do
+  printf '== %s\n' "$s"; python3 "$s.py" 2>&1 | tail -n 2
+done
+```
+
+`_check_yaml.py` / `_check_fakedm.py` / `_check_cp.py` 装了 PyYAML 才走严格解析；没装会自动降级，这时首行会打 `parse mode: regex-only`（校验变弱但脚本照样绿）。PowerShell 里逐个 `& python ".\gpu-sim\_check_xx.py"` 再只筛 `RESULT` 即可；终端是 GBK 的话先 `$env:PYTHONIOENCODING="utf-8"`，否则中文和 `⚠` 会抛 `UnicodeEncodeError`。
 
 ---
 
@@ -574,12 +585,12 @@ kubectl delete ns gpu-sim
 | chart 在 Windows/无 symlink 的 checkout 上会 fail | repo 的 `deployment/files/default-counters.csv` 是 **symlink** → `../../etc/default-counters.csv`；模板逐字：读到内容 trim 后等于 `"../../etc/default-counters.csv"` 就 `fail "source-chart defaults need symlink support; run 'task helm:package' to build a self-contained chart"`。Ubuntu clone 无影响；`core.symlinks=false` 时要么 `task helm:package`，要么给 `customMetrics` 绕过 `files/` |
 | `--kubernetes-gpu-id-type` | flag 逐字（`app.go` L295-302）：`Usage: "Map Kubernetes resources to pods using GPU ID \`TYPE\`. Possible values: '%s', '%s'"`，env `DCGM_EXPORTER_KUBERNETES_GPU_ID_TYPE`，默认取 `defaults.KubernetesGPUIdType`（= `appconfig.GPUUID`）。**本轮逐字读到常量**（`internal/pkg/appconfig/const.go`）：`GPUUID KubernetesGPUIDType = "uid"`、`DeviceName KubernetesGPUIDType = "device-name"` ⇒ 两个合法取值就是 `uid` / `device-name` |
 | UUID label 能不能改名 | `labels.go` 注释原文：“uuidLabel is included because the selected GPU UUID label name remains configurable”，代码里只追到 `metriclabels.IsBuiltIn(metricGroup, label, metric.SelectedUUIDLabelName())`，`SelectedUUIDLabelName()` 的定义位置和对应 flag/env **还没定位**（旧版 app.go 全文里没有任何 uuid-label flag）→ recipe 先别依赖 UUID label 改名 |
-| 4.9.0 相对 4.8.4 是**整体重写** | Makefile 被删（599 行）换成 `Taskfile.yml` + Bazel；配置文件换成 config v2（新增 `etc/config.yaml`）；chart 模板整套重写，并**删掉了 `role.yaml` / `rolebinding.yaml`**；`--configmap-data` 已 deprecated | release commit `4e663a526c4624ad0e18ad816f09b7be2c5348a7` 的 diffstat（961 个文件）；`deployment/AGENTS.md`、`deployment/README.md` |
-| 假卡要真出数据还差什么 | 光有 `--fake-gpus` 不够，要 DCGM 侧 NVML Injection（`NVML_INJECTION_MODE`/`NVML_YAML_FILE`）。官方 mock e2e 脚本原文：“It needs a DCGM development build with NVML injection (`nv-hostengine` and `dcgmi` on PATH) and must run as root.”，而且 “the fixtures must match `DCGM_VERSION`”；**NVSwitch / NVLink fabric 要另一份 NVSDM mock**（`--dcgm-nvsdm-mock-yaml`），NVML 注入只造 GPU | `hack/task/test-e2e-mocks.sh`（逐字）、`internal/e2e/cli/nvml_injection.go`、`internal/e2e/cluster/local_nvswitch.go` |
-| 官方发布镜像里有没有 `nv-hostengine`/`dcgmi`/注入库 | **强烈指向“没有”**：Bazel 的 `product` 目标只 stage Go 二进制 + license notice，`verify-image.sh` 用 OCI label 把 base 锁成 distroless（`org.opencontainers.image.base.name`、`com.nvidia.dcgm.version`）。Dockerfile 最终 COPY 清单还在读 ⇒ 这条按 [PARTIAL] 用 | `hack/bazel/stage-artifacts.sh`、`hack/task/verify-image.sh`（逐字） |
-| exporter 自己有哪些计数器 | 从 9001 往上：`XIDErrorsCount`、`ClockEventsCount`、`GPUHealthStatus`、`P2PStatus`、`XIDErrorsTotal`、`ClockEventsTotal`、`SystemHealthStatus` + 5 条 field-policy（9007–9011）；注释原文 “Exporter counters run from 9001 upward, above the DCGM field IDs.” ⇒ 本目录的模拟脚本只发了其中 4 条（XID / clock 的 `_TOTAL` 与 `_COUNT`），health / P2P / field-policy **没模拟**，因为取值语义还没核实 | `internal/pkg/counters/exporter_counters.go`（head+tail 逐字） |
-| NVLink/NVSwitch 字段名从哪来（exporter 没有硬编码白名单） | 字段全集就是 go-dcgm 的 `pkg/dcgm/const_fields.go`（269,453 B，首行 “Code generated by gen-fields; DO NOT EDIT.”），可用性由 DCGM 元数据 `FieldSupportsEntityGroup` 决定；探测子命令的 `--field-names` Usage 就是 “path to go-dcgm const_fields.go” | `tests/cmd/e2e-dcgm-probe/gpu_link_fields.go`（逐字） |
-| 还有别的 fake GPU 方案吗 | 官方 repo 里没有 fake device plugin；`pevik` 名下 24 个可见仓库里没有一个名字含 fake/gpu/nvidia/dcgm/operator ⇒ **别依赖** `pevik/nvidia-fake-gpu-operator`（很可能已删/改名）；gpu-operator 的 chart 已定位（**本轮新定案**，见文末「第二轮逐字补充」）：`deployments/gpu-operator/`，`values.yaml` 全文已读完 —— **整份 values 里没有任何 `fake` 类 key**，而且它**不内嵌 dcgm-exporter 子 chart**（依赖只有 node-feature-discovery），`dcgmExporter:` 那一段是被渲染进 ClusterPolicy CR 的 | `api.github.com/users/pevik/repos?per_page=100`、contents API、`deployments/gpu-operator/{Chart.yaml,values.yaml}`、`config/crd/bases/nvidia.com_clusterpolicies.yaml` |
+| 4.9.0 相对 4.8.4 是**整体重写** | Makefile 被删（599 行）换成 `Taskfile.yml` + Bazel；配置文件换成 config v2（新增 `etc/config.yaml`）；chart 模板整套重写，并**删掉了 `role.yaml` / `rolebinding.yaml`**；`--configmap-data` 已 deprecated；**出处**：release commit `4e663a526c4624ad0e18ad816f09b7be2c5348a7` 的 diffstat（961 个文件）；`deployment/AGENTS.md`、`deployment/README.md` |
+| 假卡要真出数据还差什么 | 光有 `--fake-gpus` 不够，要 DCGM 侧 NVML Injection（`NVML_INJECTION_MODE`/`NVML_YAML_FILE`）。官方 mock e2e 脚本原文：“It needs a DCGM development build with NVML injection (`nv-hostengine` and `dcgmi` on PATH) and must run as root.”，而且 “the fixtures must match `DCGM_VERSION`”；**NVSwitch / NVLink fabric 要另一份 NVSDM mock**（`--dcgm-nvsdm-mock-yaml`），NVML 注入只造 GPU；**出处**：`hack/task/test-e2e-mocks.sh`（逐字）、`internal/e2e/cli/nvml_injection.go`、`internal/e2e/cluster/local_nvswitch.go` |
+| 官方发布镜像里有没有 `nv-hostengine`/`dcgmi`/注入库 | **强烈指向“没有”**：Bazel 的 `product` 目标只 stage Go 二进制 + license notice，`verify-image.sh` 用 OCI label 把 base 锁成 distroless（`org.opencontainers.image.base.name`、`com.nvidia.dcgm.version`）。Dockerfile 最终 COPY 清单还在读 ⇒ 这条按 [PARTIAL] 用；**出处**：`hack/bazel/stage-artifacts.sh`、`hack/task/verify-image.sh`（逐字） |
+| exporter 自己有哪些计数器 | 从 9001 往上：`XIDErrorsCount`、`ClockEventsCount`、`GPUHealthStatus`、`P2PStatus`、`XIDErrorsTotal`、`ClockEventsTotal`、`SystemHealthStatus` + 5 条 field-policy（9007–9011）；注释原文 “Exporter counters run from 9001 upward, above the DCGM field IDs.” ⇒ 本目录的模拟脚本只发了其中 4 条（XID / clock 的 `_TOTAL` 与 `_COUNT`），health / P2P / field-policy **没模拟**，因为取值语义还没核实；**出处**：`internal/pkg/counters/exporter_counters.go`（head+tail 逐字） |
+| NVLink/NVSwitch 字段名从哪来（exporter 没有硬编码白名单） | 字段全集就是 go-dcgm 的 `pkg/dcgm/const_fields.go`（269,453 B，首行 “Code generated by gen-fields; DO NOT EDIT.”），可用性由 DCGM 元数据 `FieldSupportsEntityGroup` 决定；探测子命令的 `--field-names` Usage 就是 “path to go-dcgm const_fields.go”；**出处**：`tests/cmd/e2e-dcgm-probe/gpu_link_fields.go`（逐字） |
+| 还有别的 fake GPU 方案吗 | 官方 repo 里没有 fake device plugin；`pevik` 名下 24 个可见仓库里没有一个名字含 fake/gpu/nvidia/dcgm/operator ⇒ **别依赖** `pevik/nvidia-fake-gpu-operator`（很可能已删/改名）；gpu-operator 的 chart 已定位（**本轮新定案**，见文末「第二轮逐字补充」）：`deployments/gpu-operator/`，`values.yaml` 全文已读完 —— **整份 values 里没有任何 `fake` 类 key**，而且它**不内嵌 dcgm-exporter 子 chart**（依赖只有 node-feature-discovery），`dcgmExporter:` 那一段是被渲染进 ClusterPolicy CR 的；**出处**：`api.github.com/users/pevik/repos?per_page=100`、contents API、`deployments/gpu-operator/{Chart.yaml,values.yaml}`、`config/crd/bases/nvidia.com_clusterpolicies.yaml` |
 
 顺带列出与“调模拟行为”相关的默认 flag（都来自 released flag 契约文件，改之前 `helm template` 里确认渲染位置）：`-a/--address :9400`、`-c/--collect-interval 30000`（fake 值的刷新节奏）、`-x/--xid-count-window-size 300000`（XID 计数窗口，影响 XID 告警灵敏度）、`-s/--switch-devices f` / `-p/--cpu-devices` / `-d/--devices`（设备范围，NVSwitch 要靠它才纳入）、`-k/--kubernetes`、`--kubernetes-gpu-id-type uid`、`-n/--no-hostname`、`--enable-exporter-metrics false`（exporter 自监控指标）、`--max-concurrent-scrapes 16`、`--web-read-timeout 10s` / `--web-write-timeout 30s`、`--dump-enabled false`、`--enable-pprof`、`--log-format text`、`-r/--remote-hostengine-info localhost:5555`。
 
@@ -726,7 +737,7 @@ kubectl -n monitoring label servicemonitor dcgm-exporter release=<你的 kube-pr
 - 自定义指标走 `dcgmExporter.config.existingConfigMap` + `existingConfigMapKey`，原文：“When using existing config map, the new helm chart deployment can only be done if specifed the sameConfigMapKey as the previous deployment for config map data. **The metrics are expected to be listed under a key called `dcgm-metrics.csv`.**” ⇒ key 名固定。顺带一条有用的“官方自己也会写错”证据：它注释示例里 `DCGM_FI_PROF_PCIE_TX_BYTES` 的 help 写 “in MiB”，而 `DCGM_FI_DEV_GPU_UTIL` 的 help 写 “in %”（新名字代）⇒ **别把官方 help 文本当单位依据**，单位看本文开头的命名代表对照。
 - **无驱动节点上 operator 的 pod 为什么永远 NotReady（本轮最有价值的一条）**：`assets/state-dcgm-exporter/0800_daemonset.yaml` 里 initContainer `toolkit-validation` 的原文等待条件：
 
-  ```
+  ```sh
   until [ -f /run/nvidia/validations/toolkit-ready ] && { grep -qsx live /sys/module/nvidia/initstate || [ -e /dev/dxg ]; }; do echo waiting for nvidia container stack to be setup; sleep 5; done
   ```
 
@@ -787,3 +798,69 @@ kubectl -n monitoring label servicemonitor dcgm-exporter release=<你的 kube-pr
 
 - 小于约 5–6 KB 的文件能整取；6–40 KB 只给 head+tail（中段丢）；大于 100 KB 会落成可 grep 的本地 spill，但 **spill 也硬截在约 100 KB**（161 KB 的 CRD 只能拿到前 1,934 行）；269 KB 直接超时。GitHub blob 网页与 `?plain=1` 全线失败；目录枚举与 404 判定用 `api.github.com/repos/<org>/<repo>/contents/<path>?ref=<ref>` 最稳（带 `size`+`sha`）；本轮 `web_search` 端点返回 HTTP 402，所以二手信息只能靠 raw 文件，这也是部分 [UNCERTAIN] 迟迟收不拢的直接原因。
 - 已确证 404、别再试的路径：`gpu-operator/docs/gpu-operator`、`gpu-operator/main/values.yaml`（仓库根）、`internal/pkg/signalcatalog/testdata`、`tests/host/testdata/nvml-injection`、`api/nvidia/com/v1`、`api/nvidia/common/v1alpha1`（真路径是 `api/nvidia/v1/clusterpolicy_types.go`）、`docs/official-dashboard-migration.md`。
+
+---
+
+## 第三轮逐字补充（GPU Operator：一份可直接 apply 的 ClusterPolicy + 怎么绕开 initContainer 门槛）
+
+对应新文件 [gpu-operator-clusterpolicy.yaml](gpu-operator-clusterpolicy.yaml)（5 个对象：Namespace → seed ConfigMap → preflight DaemonSet → 计数表 ConfigMap → ClusterPolicy），校验脚本 [_check_cp.py](_check_cp.py)（68 项断言：CR 顶层字段名必须是 CRD 里核实过的、env-only 开关必须恰好一条、CSV 每一行都要能在 [newnames-counters.csv](newnames-counters.csv) 里找到 ACTIVE 出处、preflight 必须和 asset 的 initContainer 逐字同视角、注释里必须保留 逐字/[推断]/[UNCERTAIN] 三档标注……当前 `RESULT: ALL OK`）。
+
+### 1. CR 本体的定案依据（本轮新抓全的原文）
+
+- `apiVersion: nvidia.com/v1` / `kind: ClusterPolicy` / `metadata.name: cluster-policy` 是**逐字抄** `deployments/gpu-operator/templates/clusterpolicy.yaml`（模板里没有 namespace）。是集群级还是命名级**现查**：`kubectl get crd clusterpolicies.nvidia.com -o jsonpath='{.spec.scope}'`。
+- 顶层字段名只有这 26 个是逐字核实过的（`api/nvidia/v1/clusterpolicy_types.go` 第 47–105 行，ClusterPolicySpec 全文）：`operator daemonsets driver toolkit devicePlugin dcgmExporter dcgm nodeStatusExporter gfd mig migManager psp psa validator gds gdrcopy sandboxWorkloads vfioManager sandboxDevicePlugin vgpuManager vgpuDeviceManager cdi kataManager ccManager hostPaths kataSandboxDevicePlugin`。写错的名字会被 CRD **静默剪掉**（不报错、也不生效），所以 YAML 里只用这些。
+- 其中 `operator/daemonsets/driver/toolkit/devicePlugin/dcgmExporter/dcgm/nodeStatusExporter/gfd` 在 Go 里没有 `,omitempty` ⇒ 通常是 CRD required [推断]，所以文件里**九个都写出形状**（`operator: {}` 也行），不赌默认值。`kataManager` 的注释是逐字 `// Deprecated: This field is no longer honored by the GPU Operator.` ⇒ 不碰。
+- 本轮 `deployments/gpu-operator/values.yaml`（21 KB）**整取成功**，所以默认值都是逐字的：`dcgmExporter {repository: nvcr.io/nvidia/k8s, image: dcgm-exporter, version: 4.9.0, imagePullPolicy: IfNotPresent}`、`dcgm {repository: nvcr.io/nvidia/cloud-native, image: dcgm, version: 4.7.0-ubuntu24.04, enabled: false  # disabled by default to use embedded nv-hostengine by exporter}`、`serviceMonitor {enabled: true, interval: 15s, scrapeTimeout: 10s, honorLabels: false, additionalLabels: {}}`、默认 **true 因而被我们逐个关掉**的：`gfd`、`migManager`、`vgpuDeviceManager`、`vfioManager`、`ccManager`（`psa`、`nodeStatusExporter`、`sandboxWorkloads` 本来就 false）。
+- 两条 CRD 校验细节也逐字进了注释：image 字段带 `+kubebuilder:validation:Pattern=[a-zA-Z0-9\-]+`（名字不能有点/下划线）；`OperatorSpec.RuntimeClass` 带 `+kubebuilder:default=nvidia`（**没法置空**，躲不掉，见下面方案 D）。
+- 逐字旁证（同一个 values 文件的注释）：“It is an invalid configuration for both CRs to exist.” ⇒ ClusterPolicy（本文件）与 DRA 那条 GPUCluster 二选一；values 默认 `clusterPolicy.deployCR: true` / `gpuCluster.deployCR: false`。
+
+### 2. env-only 的 fake 开关为什么只能这么写
+
+- CRD 的 `DCGMExporterSpec` **同时**有 `args` 和 `env`（逐字），但 operator chart 的 values 里 `dcgmExporter` 段**只有 `env`、没有 `args`**（`args` 只出现在 validator/operator/driver/toolkit/devicePlugin 等段）⇒ 走 Helm 的人没有命令行通道，只有 env；直接 apply CR 就有两条通道。本文件默认用 env：
+  ```yaml
+  dcgmExporter:
+    env:
+      - name: DCGM_EXPORTER_USE_FAKE_GPUS
+        value: "true"
+  ```
+  （`args: ["--fake-gpus"]` 作为注释备选；`-o` 只改 label 不改指标名。）
+- 老账没变：`--fake-gpus` / `DCGM_EXPORTER_USE_FAKE_GPUS` 在 4.9.0 里**只被 P2P 状态采集器读**，注入的是 `NvLinkP2PStatus`（两条 GPU 的 `Link_State`）+ synthetic UUID；温度/功耗/利用率/NVLink 流量不会因此凭空出现。想在无 GPU 节点上“凭空造设备”只有 NVML 注入（需要 development build + root），落点在 `spec.dcgm`（见下）。
+- 计数表：`dcgmExporter.config.name` 的字段与要求逐字（“ConfigMap name with file **`dcgm-metrics.csv`** …”，而且 [values 原文](dcgm-exporter-fake-values.yaml) 说这个 ConfigMap 必须和 release 同 ns）。**默认不开启**：asset 的主容器 env 里写死了 `DCGM_EXPORTER_COLLECTORS=/etc/dcgm-exporter/default-counters.csv`（逐字），而 4.9.0 镜像烤了 `config.yaml` + `DCGM_EXPORTER_CONFIG_FILE`，官方 `etc/README.md` 原文警告“把卷挂到 `/etc/dcgm-exporter` 上会把 `config.yaml` 遮住，exporter 启动即报错”。operator 到底怎么挂你给的 ConfigMap（整目录？单 key？会不会顺手改 env？）在 main 上读不到渲染代码 ⇒ **[UNCERTAIN]**，YAML 里给了打开后立刻要跑的两条验证命令 + 回退动作。
+
+### 3. 无 GPU 节点上的两个硬门槛（本轮最有用的逐字发现）
+
+1. **每个 operand DaemonSet 的 initContainer**（`assets/state-dcgm-exporter/0800_daemonset.yaml`、`assets/state-dcgm/0400_dcgm.yml` 全文都读到了，两处**逐字相同**）：
+   ```sh
+   until [ -f /run/nvidia/validations/toolkit-ready ] && { grep -qsx live /sys/module/nvidia/initstate || [ -e /dev/dxg ]; }; do echo waiting for nvidia container stack to be setup; sleep 5; done
+   ```
+   它 `privileged: true`，**只挂 `/run/nvidia`**（`mountPropagation: HostToContainer`）⇒ `grep` 和 `test -e` 是在**这个容器自己的视角**里判断的（主容器同样没有 `/sys`、`/dev` 的挂载）。好消息：判据只是“文件在不在”，`test -e` 连普通文件都认 ⇒ 宿主机造假文件就有戏（两支是 `||`，`/sys/module/nvidia/initstate` 那支在无驱动节点必然不成立，靠 `/dev/dxg` 这支）。
+2. **nodeSelector 写死在 asset 里**，逐字：`nvidia.com/gpu.deploy.dcgm-exporter: "true"`、`nvidia.com/gpu.deploy.dcgm: "true"`。`DCGMExporterSpec` 里**没有** nodeSelector 字段（1000–1118 行全文读过，只有 pod annotations/labels/resources/env/args/config/serviceMonitor/…）⇒ 只能靠给节点打 label。operator 自己会不会打、会不会把手工加的擦掉 = **[UNCERTAIN]**（`internal/consts/consts.go` 全文只有 `nvidia.com/gpu.present`、`nvidia.com/gpu-operator.state`、`nvidia.com/last-applied-hash` 这类常量，没有 `deploy.*`），所以 YAML 里放了 label 看门狗循环。
+- 另一条同源风险：asset 的 `nvidia-dcgm-ctr`（独立 hostengine）**没有任何 volumeMounts**，`DCGMSpec` 也没有 volume 字段 ⇒ `NVML_YAML_FILE` 指的那个 YAML 只能**烘进你自己的镜像**里 [推断]；而且 asset 里**没有** hostengine endpoint 的环境变量，`spec.dcgm.enabled: true` 之后 exporter 怎么连过去 = [UNCERTAIN]（给了一条 grep 现查）。
+
+### 4. 绕开门槛的五条路（YAML 注释里有完整做法与验证命令）
+
+| 方案 | 做法 | 代价 / 风险 |
+| --- | --- | --- |
+| **A（默认）** | 本文件的 preflight DaemonSet 往宿主机写 `/run/nvidia/validations/toolkit-ready`、`/dev/dxg`（`mknod` 失败退回 `touch`），并把 seed 复制一份 | 它的 securityContext/挂载和 asset 的 initContainer **逐字一致**，所以它自己打印的 `GATE PASS/FAIL`、`DXG PASS/FAIL` 就是 initContainer 会不会退出的答案。`DXG FAIL` ⇒ 特权容器的 `/dev` 是自己的 tmpfs，这条路不通，改用 B/C |
+| **B** | `spec.operator.initContainer` 换成“永远 exit 0”的镜像（3 行 Dockerfile：`FROM busybox` + 覆盖 `/bin/sh` 为 `exit 0`） | `InitContainerSpec` 整块注释是逐字 `// Deprecated:` ⇒ 主分支还认不认 **[UNCERTAIN]**，apply 后必须 `kubectl get ds … \| grep -A12 initContainers` 验；image 名受 `Pattern=[a-zA-Z0-9\-]+` 限制 |
+| **C** | `kubectl patch ds nvidia-dcgm-exporter --type=json -p='[{"op":"remove","path":"/spec/template/spec/initContainers"}]'`（dcgm 同理） | operator 按 `nvidia.com/last-applied-hash` 强推 asset（常量+注释逐字）⇒ 手工 patch 很可能被回写 [推断]；被回写就挂 cron 或回 A/B |
+| **D** | RuntimeClass：`kind: RuntimeClass / metadata.name: nvidia / handler: runc`（把名字留给 operator，handler 指回 containerd 本来就有的 runtime） | 只有在 pod Pending 且事件报 RuntimeClass 时才需要；`spec.operator.runtimeClass` 的默认值是 `nvidia`（逐字）且不能置空 [推断] |
+| **E** | 完全不用 operator 跑这部分：apply [dcgm-exporter-fake-daemonset.yaml](dcgm-exporter-fake-daemonset.yaml) 或独立 chart + [dcgm-exporter-fake-values.yaml](dcgm-exporter-fake-values.yaml) | 指标形态完全一样（同一颗开关、同一个镜像），只是没有 operator 帮你建 Service/ServiceMonitor，也没有独立 dcgm pod |
+
+### 5. 这份 CR 里还留着的 [UNCERTAIN]（宁可空着也别猜）
+
+ClusterPolicy 的 scope；手工 label 会不会被擦；`spec.validator` 在 main 上**没有 `enabled` 字段**（`ValidatorSpec` 只有 plugin/toolkit/driver/cuda/vfioPCI/vgpuManager/vgpuDevices 这些子块 + repository/image/version/imagePull*/resources/args/env/hostNetwork）⇒ 千万别写 `spec.validator.enabled`（会被静默剪掉）；顺带发现 chart 模板引用了 main 的 `OperatorSpec` 里并不存在的 `operator.defaultGPUMode` ⇒ **chart 与 CRD 有 drift**，装哪个版本就看哪个版本的 CRD；`InitContainerSpec` 是否还生效；发行版 dcgm 镜像里有没有 `libnvml_injection.so`；NVML 注入 YAML 的字段结构（本文件的 seed 只给注释骨架）；operator 怎么挂载自定义 counters ConfigMap；operator 是否给 operand pod 写 `runtimeClassName`。本轮新增的抓取失败：`raw.githubusercontent.com` 两次 `TypeError: fetch failed`（重试即通），values 改用 `cdn.jsdelivr.net/gh/...` 一次成功。
+
+### 6. 顺手修的 README 结构缺陷（这就是 `_check_readme.py` 的由来）
+
+- 新脚本 [_check_readme.py](_check_readme.py)（8 项）管 README 自己：围栏必须闭合、开启的围栏要带语言标签、每张表格每行列数必须和表头一致、本地链接指向的文件必须真存在。
+- **它第一次跑就抓到一件真事故**：第 11 节那张「项目 / 核实结果」表是 **2 列**，但后加的 6 行各自多写了一列“出处”（`hack/task/test-e2e-mocks.sh`、diffstat 之类）。GitHub 风格的表格**超出表头的单元格会被丢掉** ⇒ 那 6 行的依据在渲染出来的页面上**从来没有出现过**，只在 raw 文本里。已把这 6 行的第三列折回第二列（写成“；**出处**：…”），执行脚本 [_fold_table_cells.py](_fold_table_cells.py) 留着：每条替换都断言“原文里必须恰好出现 1 次”，不敢批量盲改。
+- 第二处小缺陷：两处 shell 代码围栏没写语言标签（第 11 节的 `until` 原文、以及本节引用同一条命令的地方），已补 ` ```sh `。
+- 校验脚本本身也被修了两处：`_check_dash.py` 原先把 dashboard 自己的 `"uid": "gpu-sim-dcgm"` 误判成“硬编码 datasource uid”（那是导入用的稳定 id，不是数据源引用），现在只看 panel 的 `datasource` 对象，并额外要求 dashboard uid 落在 `[a-zA-Z0-9-]+`；`_check_yaml.py` 与 `_check_dash.py` 现在都会打 `checks run: N, failing: M` + `RESULT: ...`，所以第 0 节那条 sweep 只要筛 `RESULT` 就能一把看全绿。
+- 本机当前状态（9 个脚本全绿）：`_check_yaml` 29 项 / `_check_fakedm` / `_check_exp` / `_check_values` / `_check_cp` 68 项 / `_check_readme` 8 项 / `_csv_check` / `_alias_check` / `_check_dash` 8 项，都是 `RESULT: ALL OK`。
+
+### 7. 上手顺序（就三条命令，其余在 YAML 注释里）
+
+1. `kubectl apply -f gpu-operator-clusterpolicy.yaml`，然后 `kubectl -n gpu-operator logs ds/gpu-sim-operator-preflight --tail=30` 看 `GATE/DXG` 那几行是 PASS 还是 FAIL。
+2. `kubectl label node <node> nvidia.com/gpu.deploy.dcgm-exporter=true nvidia.com/gpu.deploy.dcgm=true --overwrite`（两颗都是 asset 里写死的 label）。
+3. `kubectl -n gpu-operator logs ds/nvidia-dcgm-exporter --tail=40` + `… exec -c nvidia-dcgm-exporter ds/nvidia-dcgm-exporter -- sh -c 'wget -qO- 127.0.0.1:9400/metrics | grep -iE "p2p|nvlink|synthetic"'`：看到 fake 注入的 P2P/NVLink 状态行 + synthetic uuid 就算成；看不到就先确认那颗 env 真进了 pod（`kubectl get ds nvidia-dcgm-exporter -o yaml | grep -A4 DCGM_EXPORTER_USE_FAKE_GPUS`）。

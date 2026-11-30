@@ -1,0 +1,538 @@
+# =============================================================================
+# gpu-sim/gpu-operator-clusterpolicy.yaml
+# NVIDIA GPU Operator 路线：一份可以直接 kubectl apply 的 ClusterPolicy（无 GPU /
+# 无驱动节点上跑 dcgm-exporter 的 fake 模式）+ 绕开 initContainer 门槛的辅助对象。
+#
+# 证据等级标注约定（本文件内所有注释都用这三档）：
+#   [逐字]   = 抄自官方原文（下面列了出处），可以直接信
+#   [推断]   = 由逐字证据推出来的结论，方向可靠但没有原文直接说
+#   [UNCERTAIN] = 官方 main 分支读不到 / 与版本强相关，必须在你集群里现查
+#
+# 出处（本轮抓取的原文，main 分支 = 4.9.0 那一代）：
+#   [CRD]   api/nvidia/v1/clusterpolicy_types.go   （ClusterPolicySpec 全文 = 该文件第 47–105 行）
+#   [VALS]  deployments/gpu-operator/values.yaml    （全文）
+#   [TPL]   deployments/gpu-operator/templates/clusterpolicy.yaml （CR 的渲染模板）
+#   [ASSET-E] assets/state-dcgm-exporter/0800_daemonset.yaml （全文）
+#   [ASSET-D] assets/state-dcgm/0400_dcgm.yml               （全文）
+#   [CONST] internal/consts/consts.go                        （全文）
+#
+# -----------------------------------------------------------------------------
+# 无 GPU 节点上 operator 的两个硬门槛（都是 [逐字]，这是本文件的立论基础）
+#
+# 1) 每个 operand DaemonSet 都有同名 initContainer `toolkit-validation`，args 原文：
+#      "until [ -f /run/nvidia/validations/toolkit-ready ] && \
+#         { grep -qsx live /sys/module/nvidia/initstate || [ -e /dev/dxg ]; }; \
+#       do echo waiting for nvidia container stack to be setup; sleep 5; done"
+#    它 privileged: true，且 **只挂 /run/nvidia**（mountPropagation: HostToContainer），
+#    所以 `/sys/module/nvidia/initstate` 和 `/dev/dxg` 是在这个容器自己的命名空间里判断的
+#    ([ASSET-E]/[ASSET-D] 全文可见：主容器的 volumeMounts 里也没有 /sys、/dev)。
+#    ⇒ 只要「门槛文件存在」且「/dev/dxg 存在」这两件事在**容器视角**里成立，initContainer 就会退出。
+#
+# 2) 每个 operand DaemonSet 的 nodeSelector 是硬编码在 asset 里的，例如 [逐字]：
+#      assets/state-dcgm-exporter/0800_daemonset.yaml -> nodeSelector: nvidia.com/gpu.deploy.dcgm-exporter: "true"
+#      assets/state-dcgm/0400_dcgm.yml               -> nodeSelector: nvidia.com/gpu.deploy.dcgm: "true"
+#    ClusterPolicySpec 里 **没有** dcgmExporter.nodeSelector 这类字段（[CRD] 第 1000–1118 行读全文可见），
+#    所以只能靠给节点打 label 让它们落上来。
+#
+# -----------------------------------------------------------------------------
+# 使用顺序（在已经 helm install gpu-operator 的前提下；operator 本体需要能跑，
+# 它是普通 Deployment，不需要 GPU）
+#
+#   kubectl create ns gpu-operator           # 用别的 ns 就把本文件所有 namespace 一起换掉
+#   kubectl apply -f gpu-operator-clusterpolicy.yaml      # Namespace/ConfigMap/RuntimeClass(注释里)/preflight/CR
+#   # 等 preflight 把门槛文件写好（看它的日志）：
+#   kubectl -n gpu-operator logs ds/gpu-sim-operator-preflight --tail=30
+#   # 给目标节点打 label（operator 可能会自己打，也可能把手工加的擦掉，见文末「label 归属」）：
+#   kubectl label node <node> nvidia.com/gpu.deploy.dcgm-exporter=true nvidia.com/gpu.deploy.dcgm=true --overwrite
+#   # 看 operand 起来没有：
+#   kubectl -n gpu-operator get ds,pod -o wide | grep -Ev 'driver|toolkit'
+#   kubectl -n gpu-operator logs ds/nvidia-dcgm-exporter --tail=40
+#
+# 想先只跑 exporter、不要独立 hostengine：把 spec.dcgm.enabled 改成 false（exporter 用
+# 内置 nv-hostengine；fake 的 P2P 注入走 exporter 自己的代码，不依赖独立 dcgm pod）。
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gpu-operator
+---
+# -----------------------------------------------------------------------------
+# seed：NVML 注入用的 mock YAML 样例（**默认全注释**，字段结构我没逐字核实 [UNCERTAIN]）。
+# 它只是给你一份可改的骨架 + 让文件在节点上留一份副本，方便你烘进自定义 dcgm 镜像。
+#
+# 为什么必须烘进镜像（不是挂进去）：[ASSET-D] 全文里 `nvidia-dcgm-ctr` 这个主容器
+# **没有任何 volumeMounts**（只有 initContainer 挂 /run/nvidia），而 DCGMSpec 也没有
+# 加 volume/volumeMount 的字段 [CRD] ⇒ 想让 nv-hostengine 读到 NVML_YAML_FILE，
+# 该路径必须在容器自己的文件系统里存在 ⇒ 只能自定义镜像。[推断]
+#
+# 而且注入本身有官方硬性前提 [逐字]（dcgm-exporter 仓库 README 原文）：
+#   "It needs a A development build with NVML injection (`nv-hostengine` and `dcgmi` on
+#    PATH) and must run as root."
+# ⇒ 发行版镜像里有没有 libnvml_injection.so 我没核实 [UNCERTAIN]，现查：
+#   docker run --rm --entrypoint sh nvcr.io/nvidia/cloud-native/dcgm:4.7.0-ubuntu24.04 \
+#     -c 'ls -l /*nvml_injection* /usr/lib/**/nvml_injection* 2>/dev/null; nv-hostengine -h | head -5'
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gpu-sim-fake-gpus
+  namespace: gpu-operator
+  labels:
+    gpu-sim/role: nvml-injection-seed
+data:
+  fake-gpus.yaml: |
+    # NVML 注入 mock YAML —— 骨架而已，字段名/层级 **未逐字核实** [UNCERTAIN]。
+    # 权威来源：NVIDIA/DCGM 仓库 master 分支 `nvml-injection/` 目录（main 分支 404，只有 master 有），
+    # 以及 dcgm-exporter 仓库里的 e2e 夹具：
+    #   任务 `task test:e2e:mocks`（Taskfile.yml:1778）用的 flag --dcgm-nvml-injection-yaml /
+    #   --dcgm-nvsdm-mock-yaml，环境变量 NVML_INJECTION_DIR / NVSDM_MOCK_DIR。
+    # 官方还要求 mock 文件的版本要和 DCGM_VERSION 对得上（版本不对 DCGM 会直接拒绝）。
+    #
+    # 想要的效果（H200 x8 + NVLink 拓扑）：照上面目录里的现成 YAML 抄一份，
+    # 数一下 GPU 条数、把 gpu uuid/model/pci 填成你要的样子，再存成这个 key。
+    #
+    # 结构大致长这样（**只是示意，别照着填**）：
+    # nvml_injection:
+    #   gpus: [...]          # 每块卡的 index / uuid / model_name / pci_bus_id / 显存 / 频率 / nvlink 拓扑
+    #   deviations: [...]    # 要覆盖的具体 NVML 查询返回值
+---
+# -----------------------------------------------------------------------------
+# preflight：把 initContainer 等的那两样东西在**节点上**造出来，并且用**同一个 privileged
+# 视角**自检（这个 pod 的 securityContext / volumeMounts 故意做得和 asset 的
+# toolkit-validation 一模一样，所以它打印的 PASS/FAIL 就是 initContainer 会看到的结果）。
+#
+# 它做的事（都是写宿主机路径，通过 /host 挂进去）：
+#   1. /run/nvidia/validations/toolkit-ready      —— 门槛的第一个条件要的文件 [逐字条件]
+#   2. /run/nvidia/gpu-sim/fake-gpus.yaml         —— seed 的副本（给自定义镜像/排错用）
+#   3. /dev/dxg                                   —— 门槛第二个条件的兜底支（`test -e` 认普通文件，
+#                                                   所以 mknod 失败就直接 touch）
+# -----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gpu-sim-operator-preflight
+  namespace: gpu-operator
+  labels:
+    app: gpu-sim-operator-preflight
+    gpu-sim/role: gate-seeder
+spec:
+  selector:
+    matchLabels:
+      app: gpu-sim-operator-preflight
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: gpu-sim-operator-preflight
+        gpu-sim/role: gate-seeder
+    spec:
+      # 不打 nodeSelector：每个节点都要铺门槛文件；taint 全部容忍。
+      tolerations:
+        - operator: Exists
+      priorityClassName: system-node-critical
+      automountServiceAccountToken: false
+      containers:
+        - name: preflight
+          # busybox 够用（sh/mkdir/touch/grep/mknod 都有）。集群拉不到 docker.io 就换成你
+          # 仓里的 busybox/alpine 等价镜像；换成没有 mknod 的镜像也行（脚本会退回 touch）。
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          # privileged 是刻意的：要复现 asset initContainer 的视角，也要能在宿主机 mknod。
+          securityContext:
+            privileged: true
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              mkdir -p /host/run/nvidia/validations /host/run/nvidia/gpu-sim
+              touch /host/run/nvidia/validations/toolkit-ready
+              if [ -f /seed/fake-gpus.yaml ]; then
+                cp /seed/fake-gpus.yaml /host/run/nvidia/gpu-sim/fake-gpus.yaml
+              fi
+              if [ ! -e /host/dev/dxg ]; then
+                mknod /host/dev/dxg c 236 0 2>/dev/null || touch /host/dev/dxg
+              fi
+              while :; do
+                echo "--- gpu-sim preflight"
+                # 下面三条是「initContainer 视角」的自检，故意用容器自己的 /run、/sys、/dev
+                if [ -f /run/nvidia/validations/toolkit-ready ]; then
+                  echo "GATE PASS  : 容器里看得见 /run/nvidia/validations/toolkit-ready"
+                else
+                  echo "GATE FAIL  : 容器里看不到门槛文件（/host 的写入没生效？）"
+                fi
+                if grep -qsx live /sys/module/nvidia/initstate; then
+                  echo "MODULE PASS: /sys/module/nvidia/initstate = live"
+                else
+                  echo "MODULE MISS: 没有 nvidia 模块（正常；我们靠 /dev/dxg 那一支）"
+                fi
+                if [ -e /dev/dxg ]; then
+                  echo "DXG PASS   : 特权容器里看得见 /dev/dxg => 门槛可以靠宿主机假文件满足"
+                else
+                  echo "DXG FAIL   : 特权容器里看不到 /dev/dxg（容器 /dev 是自己的 tmpfs）"
+                  echo "             => 宿主机假文件这条路不通，改用文末方案 B(stub 镜像) 或 C(patch)"
+                fi
+                sleep 60
+              done
+          volumeMounts:
+            - name: host-root
+              mountPath: /host
+              mountPropagation: Bidirectional
+            # 这一条是和 asset initContainer 逐字对齐的（同样路径、同样 HostToContainer），
+            # 所以 GATE 那一行的 PASS/FAIL 就是它会不会退出的答案。
+            - name: run-nvidia
+              mountPath: /run/nvidia
+              mountPropagation: HostToContainer
+            - name: seed
+              mountPath: /seed
+              readOnly: true
+      volumes:
+        - name: host-root
+          hostPath:
+            path: /
+            type: Directory
+        - name: run-nvidia
+          hostPath:
+            path: /run/nvidia
+            # 不做 type: Directory 硬校验：preflight 自己会把目录建出来。
+        - name: seed
+          configMap:
+            name: gpu-sim-fake-gpus
+---
+# -----------------------------------------------------------------------------
+# 可选：自定义计数表 ConfigMap。key 名字是官方硬要求 [逐字]（[VALS] 原文）：
+#   "When pointing to an existing ConfigMap, the ConfigMap must exist in the same namespace
+#    as the release. The metrics are expected to be listed under a key called `dcgm-metrics.csv`."
+#
+# 下面这份内容直接取自本目录 newnames-counters.csv 的 ACTIVE 行（每一个字段名都有官方出处，
+# 单位是新名那一代：利用率是 0..1 的 ratio、频率是 Hz、显存是 bytes）。
+#
+# ⚠ 4.9.0 这代有个坑（[UNCERTAIN]，务必先看再打开 CR 里的 config）：
+#   镜像里烤了 /etc/dcgm-exporter/config.yaml，并设了 DCGM_EXPORTER_CONFIG_FILE 指它；
+#   官方 etc/README.md 原文警告 "Mounting a volume over /etc/dcgm-exporter hides config.yaml,
+#   and the exporter then stops at startup with an error naming the file and
+#   DCGM_EXPORTER_CONFIG_FILE."
+#   而 asset 的主容器 env 里写死了 DCGM_EXPORTER_COLLECTORS=/etc/dcgm-exporter/default-counters.csv
+#   [逐字，ASSET-E]。operator 具体怎么挂你给的 ConfigMap（挂整个目录？还是只挂那个 key？会不会
+#   顺手改 DCGM_EXPORTER_COLLECTORS？）我在 main 上没读到渲染代码（internal/resource/ 在 main 已不存在，
+#   internal/ 下只有 consts 等包）[UNCERTAIN]。
+#   ⇒ 默认**不开启** CR 里的 config；开启后立刻按这两条验：
+#       kubectl -n gpu-operator get ds nvidia-dcgm-exporter -o yaml | grep -B2 -A8 volumeMounts
+#       kubectl -n gpu-operator logs ds/nvidia-dcgm-exporter --tail=50
+#     日志里出现 config.yaml / DCGM_EXPORTER_CONFIG_FILE 找不到 => 挂目录把 config.yaml 遮住了，
+#     回退：删掉 CR 里的 config（用镜像自带的 default-counters.csv）。
+#     真需要自定义表时更稳的做法是 args 显式指文件（CRD 里 dcgmExporter 有 args 字段 [逐字]，
+#     chart values 里倒没有 [逐字]）：args: ["-f", "/etc/dcgm-exporter/chart/... 你自己的路径"]
+# -----------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gpu-sim-dcgm-metrics
+  namespace: gpu-operator
+  labels:
+    gpu-sim/role: counters
+data:
+  dcgm-metrics.csv: |
+    # gpu-sim 计数表（新名一代，字段名逐个有官方原文出处；详见同目录 newnames-counters.csv 的注释）
+    # Clocks
+    DCGM_FI_DEV_SM_CLOCK_HERTZ, gauge, SM clock frequency in hertz.
+    DCGM_FI_DEV_MEMORY_CLOCK_HERTZ, gauge, Memory clock frequency in hertz.
+    # Temperature
+    DCGM_FI_DEV_MEMORY_TEMP_CELSIUS, gauge, Memory temperature (in C).
+    DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, GPU temperature (in C).
+    # Power
+    DCGM_FI_DEV_BOARD_POWER_WATTS, gauge, Power draw (in W).
+    DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL, counter, GPU energy consumed since the driver was reloaded in joules.
+    # Utilization (ratio, not percent)
+    DCGM_FI_DEV_GPU_UTIL_RATIO, gauge, GPU utilization as a ratio.
+    DCGM_FI_DEV_MEMORY_UTIL_RATIO, gauge, Memory utilization as a ratio.
+    DCGM_FI_DEV_ENC_UTIL_RATIO, gauge, Encoder utilization as a ratio.
+    DCGM_FI_DEV_DEC_UTIL_RATIO, gauge, Decoder utilization as a ratio.
+    # Memory (bytes)
+    DCGM_FI_DEV_FB_CAPACITY_BYTES, gauge, Total framebuffer capacity in bytes.
+    DCGM_FI_DEV_FB_FREE_BYTES, gauge, Free framebuffer memory in bytes.
+    DCGM_FI_DEV_FB_USED_BYTES, gauge, Used framebuffer memory in bytes.
+    # Errors
+    DCGM_FI_DEV_XID_ERROR, gauge, Value of the last XID error encountered.
+    # NVLink（4.9.0 默认 CSV 里唯一 ACTIVE 的 NVLink 行）
+    DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND, gauge, Total NVLink throughput across all lanes in bytes per second.
+    # PCIe
+    DCGM_FI_DEV_PCIE_REPLAY_TOTAL, counter, Total number of PCIe retries.
+    DCGM_FI_PROF_PCIE_TX_BYTES, gauge, The rate of data transmitted over the PCIe bus - including both protocol headers and data payloads - in bytes per second.
+    DCGM_FI_PROF_PCIE_RX_BYTES, gauge, The rate of data received over the PCIe bus - including both protocol headers and data payloads - in bytes per second.
+    # --fake-gpus 注入的是 P2P/NVLink 状态这一路；它要不要在 CSV 里显式列一行我没逐字核实
+    # [UNCERTAIN]。先抓一遍指标看真名，再决定打开哪一行：
+    #   kubectl -n gpu-operator exec -c nvidia-dcgm-exporter ds/nvidia-dcgm-exporter -- \
+    #     sh -c 'wget -qO- 127.0.0.1:9400/metrics | grep -i -E "p2p|nvlink|synthetic"'
+    # DCGM_EXP_P2P_STATUS, gauge, P2P status between GPUs.
+---
+# -----------------------------------------------------------------------------
+# ClusterPolicy 本体
+#
+# apiVersion/kind/metadata.name 是 [逐字] 抄 [TPL]：
+#   apiVersion: nvidia.com/v1 / kind: ClusterPolicy / metadata.name: cluster-policy
+# [TPL] 里没有写 metadata.namespace。ClusterPolicy 是集群级还是命名级请现查（一条命令）：
+#   kubectl get crd clusterpolicies.nvidia.com -o jsonpath='{.spec.scope}'; echo
+# 若返回 Namespaced，就把下面 metadata 里的 namespace 注释放开并填你的 ns。
+#
+# 顶层字段名全部取自 [CRD] 第 47–105 行的 ClusterPolicySpec（逐字 json tag）：
+#   operator, daemonsets, driver, toolkit, devicePlugin, dcgmExporter, dcgm,
+#   nodeStatusExporter, gfd, mig, migManager, psp, psa, validator, gds, gdrcopy,
+#   sandboxWorkloads, vfioManager, sandboxDevicePlugin, vgpuManager,
+#   vgpuDeviceManager, cdi, kataManager, ccManager, hostPaths, kataSandboxDevicePlugin
+# 其中前九个在 Go 里没有 `,omitempty`（= CRD 里通常是 required）[推断]，所以本文件**九个都写出来**，
+# 不依赖默认值；其余只写需要关掉的。
+#
+# 另外两条 [逐字] 事实会影响这份 CR：
+#   * [TPL] 注释原文："It is an invalid configuration for both CRs to exist."
+#     —— ClusterPolicy 与 GPUCluster（DRA 那条）二选一；helm values 默认
+#     clusterPolicy.deployCR: true / gpuCluster.deployCR: false，所以我们走 ClusterPolicy。
+#     若你之前开过 DRA，先 kubectl get gpucluster 确认没残留。
+#   * [CRD] OperatorSpec.RuntimeClass 带 +kubebuilder:default=nvidia [逐字]，而且空字符串会被
+#     omitempty 当成没设 ⇒ **没法把它置空**。没有 nvidia 运行时/RuntimeClass 时 operand pod 可能被
+#     admission 拒（"RuntimeClass \"nvidia\" not found" / no runtime handler）。operator 是否真给
+#     operand pod 写 runtimeClassName 我没逐字核实 [UNCERTAIN]（asset YAML 里没有这一行）。
+#     现查 + 备选修法见文件末尾「方案 D」。
+#
+# fake 开关（本题核心）：
+#   dcgm-exporter 4.9.0 的 --fake-gpus 有对应的环境变量 DCGM_EXPORTER_USE_FAKE_GPUS [逐字]，
+#   而 [CRD] 的 DCGMExporterSpec 里 env 和 args 都有（env 用于 "Optional: List of environment
+#   variables" [逐字]），但 [VALS] 的 dcgmExporter 段只有 env、**没有 args** [逐字]。
+#   ⇒ 走 CR（就是本文件这条路）用 env 最干净：env-only。args 的写法也给了（注释里），二选一即可。
+#
+# ★ fake 到底假什么（别期待错东西）：4.9.0 里 --fake-gpus 只被 P2P 状态采集器读，
+#   它注入的是 dcgm.NvLinkP2PStatus（两条 GPU 的 Link_State）+ synthetic GPU UUID；
+#   温度/功耗/利用率/NVLink 流量这些**不会**因为 --fake-gpus 而凭空出现（那些要靠 NVML 注入，
+#   见 spec.dcgm 那段，且需要 development build）。[逐字代码 + 推断]
+# =============================================================================
+apiVersion: nvidia.com/v1
+kind: ClusterPolicy
+metadata:
+  name: cluster-policy
+  labels:
+    gpu-sim/role: env-only-fake
+  # namespace: gpu-operator      # 只有 kubectl get crd clusterpolicies.nvidia.com -o jsonpath='{.spec.scope}' 返回 Namespaced 时才需要
+  annotations:
+    gpu-sim/note: "env-only fake gpus; driver/toolkit off; gate seeded by preflight"
+spec:
+  # 九个 required-ish 的顶层块先都写出形状，避免依赖 CRD 默认值 [推断]。
+  operator: {}
+
+  daemonsets:
+    # [CRD] DaemonsetsSpec.tolerations 字段名逐字；asset 自己只容忍 nvidia.com/gpu，
+    # 控制面/其他 taint 靠这里放行。
+    tolerations:
+      - operator: Exists
+
+  driver:
+    enabled: false        # [CRD] DriverSpec.Enabled [逐字]；无 GPU 不要装驱动
+
+  toolkit:
+    enabled: false        # [CRD] ToolkitSpec.Enabled [逐字]；container-toolkit 也走同一个门槛文件
+
+  devicePlugin:
+    enabled: false        # [CRD] DevicePluginSpec.Enabled [逐字]
+    # 为什么关：k8s-device-plugin main 分支没有任何 fake/mock 模式，没有设备时原文行为是
+    #   klog.Info("No devices found. Waiting indefinitely.")  [逐字]
+    # ⇒ 它只会一直等，不会凭 --fake-gpus 变出可调度资源。要 nvidia.com/gpu 可调度得走
+    # 「假 /dev/nvidia* + 自建 device plugin」那条路（见 README 路线 2）。
+
+  nodeStatusExporter:
+    enabled: false        # [CRD] NodeStatusExporterSpec.Enabled [逐字]（[VALS] 默认也是 false）
+
+  gfd:
+    enabled: false        # [CRD] GPUFeatureDiscoverySpec.Enabled [逐字]；GPU Feature Discovery 要 NVML
+
+  # ---- 独立 nv-hostengine：NVML 注入的落点（本题第二个要求） ----
+  dcgm:
+    enabled: true         # false 时 exporter 用内置 nv-hostengine；只要 fake P2P 的话 false 更省一个 pod
+    # 镜像三元组照 [VALS] 的 dcgm 段逐字（image 字段带 +kubebuilder:validation:Pattern=[a-zA-Z0-9\-]+，
+    # 名字里不能有点/下划线 [逐字]）：
+    repository: nvcr.io/nvidia/cloud-native
+    image: dcgm
+    version: 4.7.0-ubuntu24.04
+    imagePullPolicy: IfNotPresent
+    # NVML 注入的两个环境变量名是 [逐字]（dcgm-exporter / DCGM 文档原文）：
+    #   NVML_INJECTION_MODE=True   NVML_YAML_FILE=<yaml 路径>
+    # ⚠ 打开下面两行之前先确认两件事，否则 hostengine 只是启动然后报读不到文件：
+    #   1) 这个镜像里有注入用的 libnvml_injection.so / development build（上面 ConfigMap 注释给了现查命令）[UNCERTAIN]
+    #   2) NVML_YAML_FILE 的路径在 **主容器里**可见：asset 的 nvidia-dcgm-ctr 没有任何 volumeMounts
+    #      [逐字 ASSET-D]，DCGMSpec 也没有 volume 字段 [CRD] ⇒ 只能把 YAML 烘进你自己的镜像里。[推断]
+    # env:
+    #   - name: NVML_INJECTION_MODE
+    #     value: "True"
+    #   - name: NVML_YAML_FILE
+    #     # 这个路径必须在你自定义镜像的内部；/run/nvidia 那份只是 host 上的副本。
+    #     value: /opt/gpu-sim/fake-gpus.yaml
+    # args: []            # [CRD] DCGMSpec.Args 存在 [逐字]；hostengine 的 args 一般不用动
+    # hostPort: 5555      # [CRD] DCGMSpec.HostPort 存在 [逐字]；要从节点上跑 dcgmi 排错就打开
+    # hostNetwork: false  # [CRD] DCGMSpec.HostNetwork 存在 [逐字]
+
+  # ---- exporter 本体：env-only 的 fake ----
+  dcgmExporter:
+    enabled: true         # [CRD] DCGMExporterSpec.Enabled [逐字]
+    # 镜像三元组照 [VALS] 的 dcgmExporter 段逐字：
+    repository: nvcr.io/nvidia/k8s
+    image: dcgm-exporter
+    version: "4.9.0"
+    imagePullPolicy: IfNotPresent
+    env:
+      # ★ 本题要求的那一颗开关，env-only 写法（等价于命令行 --fake-gpus）：
+      - name: DCGM_EXPORTER_USE_FAKE_GPUS
+        value: "true"
+      # 想让 label 回到 3.x 那代（DCGM_FI_DEV_* 之外的 hostname/pod/namespace 旧命名）就加 -o，
+      # 注意 -o 只改 label，不改指标名 [逐字]：
+      # - name: DCGM_EXPORTER_USE_OLD_NAMESPACE   # [UNCERTAIN] 这颗 env 是否存在我没逐字核实；不确定就用下面 args 那行
+    # args: ["--fake-gpus"]        # CRD 支持（[CRD] DCGMExporterSpec.Args，chart values 里反倒没有）；与 env 二选一
+    # args: ["-o"]                 # 要旧 label 名的话：-o/--use-old-namespace 只重命名 label [逐字]
+    # 计数表：默认不开（用镜像里的 default-counters.csv，4.9.0 那份就是新名 ACTIVE 集）。
+    # 要开就解注下面两行，并**立刻**按上面 ConfigMap 注释里的两条命令验一遍（config.yaml 遮罩风险）。
+    # config:
+    #   name: gpu-sim-dcgm-metrics    # [CRD] DCGMExporterMetricsConfig 只有一个 name 字段 [逐字]：
+    #                                # "ConfigMap name with file dcgm-metrics.csv for metrics to be collected by NVIDIA DCGM Exporter"
+    # Pod label/UID 富化（要就开，注意 [VALS] 原文：任意为 true 时 operator 会建 cluster-scoped
+    # ClusterRole/ClusterRoleBinding，且建议用 podLabelAllowlistRegex 限基数）：
+    # enablePodLabels: true
+    # enablePodUID: false
+    # podLabelAllowlistRegex:
+    #   - "^app$"
+    serviceMonitor:
+      # 集群里没有 prometheus-operator 的 ServiceMonitor CRD 就把这里改 false（否则 operator 建不出来）。
+      enabled: true
+      interval: 30s        # [VALS] 默认 15s；跟我们自己那套保持一致用 30s
+      scrapeTimeout: 25s   # [VALS] 默认 10s
+      honorLabels: true    # [VALS] 默认 false；exporter 已带 hostname/pod 等 label 时建议 true
+      # additionalLabels 在 operator 的 CRD 里有（ServiceMonitorConfig.AdditionalLabels [逐字]），
+      # 在**独立 dcgm-exporter chart** 的 values 里没有 —— 这是两条路的差别之一 [逐字]。
+      # 你的 Prometheus 用 serviceMonitorSelector 挑 ServiceMonitor 的话，把匹配标签放这里：
+      additionalLabels:
+        gpu-sim: "true"
+      # relabelings: []        # [CRD] ServiceMonitorConfig.Relabelings [逐字]
+      # metricRelabelings: []  # [CRD] ServiceMonitorConfig.MetricRelabelings [逐字]
+
+  # ---- 其余组件在没有 GPU 的节点上都会卡在同一个门槛/没有 NVML，统一关掉 ----
+  migManager:
+    enabled: false        # [CRD] MIGManagerSpec.Enabled [逐字]（[VALS] 默认 true）
+  psa:
+    enabled: false        # [CRD] PSASpec.Enabled [逐字]（[VALS] 默认 false；避免 privileged pod 被 PSA 拦）
+  vgpuDeviceManager:
+    enabled: false        # [CRD] VGPUDeviceManagerSpec.Enabled [逐字]（[VALS] 默认 true）
+  vfioManager:
+    enabled: false        # [CRD] VFIOManagerSpec.Enabled [逐字]（[VALS] 默认 true）
+  ccManager:
+    enabled: false        # [CRD] CCManagerSpec.Enabled [逐字]（[VALS] 默认 true）
+  sandboxWorkloads:
+    enabled: false        # [CRD] SandboxWorkloadsSpec [逐字]（[VALS] 默认 false）
+    defaultWorkload: container
+  # sandboxDevicePlugin:
+  #   enabled: false      # [CRD] SandboxDevicePluginSpec.Enabled [逐字]；sandboxWorkloads 关了就不需要
+  # gds / gdrcopy: [VALS] 默认已 false，不写
+  # cdi: [VALS] 默认 cdi.enabled: true；CDIConfigSpec 的字段我没在 main 的可读区读到 [UNCERTAIN]，
+  #            所以这里不动它。要关就现查：kubectl explain clusterpolicy.spec.cdi
+  #
+  # validator（校验）在 main 上**没有 enabled 字段** [逐字：ValidatorSpec 只有 plugin/toolkit/driver/
+  # cuda/vfioPCI/vgpuManager/vgpuDevices 这些子块（子块只有 env）+ repository/image/version/
+  # imagePullPolicy/imagePullSecrets/resources/args/env/hostNetwork]。[VALS] 的 validator 段也没有 enabled。
+  # ⇒ 别写 spec.validator.enabled（会被 CRD 静默剪掉）。驱动/toolkit 都关了以后校验还会不会跑、
+  #   会不会把 ClusterPolicy 状态标成 NotReady，我没逐字核实 [UNCERTAIN]；状态字段只影响
+  #   kubectl 显示，不影响 metrics。现查：kubectl explain clusterpolicy.spec.validator
+  #
+  # hostPaths 照 [VALS] 逐字（[CRD] HostPathsSpec 有 rootFS/driverInstallDir/kubeletRootDir）：
+  hostPaths:
+    rootFS: /
+    driverInstallDir: /run/nvidia/driver
+  #  kubeletRootDir: /var/lib/kubelet   # 空则默认 /var/lib/kubelet [逐字注释]
+---
+# =============================================================================
+# 绕开门槛的选项（A–E，按代价从低到高；A 已由上面的 preflight 实现）
+#
+# 方案 A（本文件默认，代价最低）：宿主机造假文件
+#   preflight 写 /run/nvidia/validations/toolkit-ready + /dev/dxg，initContainer 自己满足退出条件。
+#   成不成看 preflight 日志里 DXG PASS/FAIL 那行（它和 initContainer 是同一个 privileged 视角）。
+#   DXG FAIL 就说明特权容器的 /dev 是自己的 tmpfs，宿主机这条路不通 ⇒ 用 B 或 C。
+#   （[逐字] 判据只看 `test -e /dev/dxg`，所以普通文件也算过；`grep -qsx live /sys/module/nvidia/initstate`
+#    这一支在无驱动节点上必然不成立，两支是 || 关系，任一支过就行。）
+#
+# 方案 B：换个「永远退出 0」的 initContainer 镜像
+#   [CRD] OperatorSpec.InitContainer 存在 [逐字]（字段：repository/image/version/imagePullPolicy/imagePullSecrets），
+#   但整个 InitContainerSpec 的注释是 "// Deprecated: InitContainerSpec describes configuration for
+#   initContainer image used with all components" [逐字] ⇒ main 上还认不认这条 [UNCERTAIN]，
+#   apply 后必须验：kubectl -n gpu-operator get ds nvidia-dcgm-exporter -o yaml | grep -A12 initContainers
+#   镜像做法（3 行 Dockerfile，构建后 push 到你自己的仓）：
+#     FROM busybox:1.36
+#     RUN rm -f /bin/sh && printf '#!/bin/sh\nexit 0\n' > /bin/sh && chmod 755 /bin/sh
+#   （asset 的 initContainer 用 command: ['sh','-c']，PATH 里解析到 /bin/sh ⇒ 覆盖它就永远秒退。）
+#   CR 里写：
+#     operator:
+#       initContainer:
+#         repository: <你的仓>
+#         image: gpu-sim-noop-init        # 注意 image 有 Pattern=[a-zA-Z0-9\-]+，不能带点 [逐字]
+#         version: "1"
+#         imagePullPolicy: IfNotPresent
+#
+# 方案 C：apply 完直接把 initContainers 摘掉
+#   kubectl -n gpu-operator patch ds nvidia-dcgm-exporter --type=json \
+#     -p='[{"op":"remove","path":"/spec/template/spec/initContainers"}]'
+#   kubectl -n gpu-operator patch ds nvidia-dcgm              --type=json \
+#     -p='[{"op":"remove","path":"/spec/template/spec/initContainers"}]'
+#   ⚠ operator 会不会把手工改动写回去，我没逐字核实 [UNCERTAIN]；有个旁证：[CONST] 里有
+#     "NvidiaAnnotationHashKey = nvidia.com/last-applied-hash  # annotation name for last applied hash by gpu-operator"
+#     [逐字] ⇒ operator 是按 last-applied-hash 强推 asset 的路子，你改 CR 或它比对 hash 时很可能覆盖。
+#     真被覆盖就把这条 patch 挂成 cron（或跟 preflight 一样跑个小 controller），或者干脆用方案 A/B。
+#     摘掉 initContainer 之后 fake 不受影响（fake 是 exporter 自己的 env/flag，与门槛无关）[推断]。
+#
+# 方案 E（最保底，完全不碰门槛）：不用 operator 跑这部分
+#   直接 apply 本目录 dcgm-exporter-fake-daemonset.yaml（照抄上游 dcgm-exporter 仓库
+#   deployment/examples/dcgm-exporter.yaml 的裸 DaemonSet + fake 开关），或走独立 chart +
+#   dcgm-exporter-fake-values.yaml。指标形态和这份 CR 跑出来的是同一套（同一颗开关、同一个镜像），
+#   差别只是没有 operator 帮你建 Service/ServiceMonitor、也没有 dcgm pod。
+#   想「报表先跑起来、operator 以后再说」就用这条。[推断]
+#
+# 方案 D：RuntimeClass（可能撞上，也可能完全不涉及）
+#   现象：pod Pending 且事件里是 RuntimeClass 相关报错。
+#   现查：kubectl get runtimeclass；kubectl -n gpu-operator describe pod ... | grep -i runtimeclass
+#   修法（把名叫 nvidia 的 RuntimeClass 指到 containerd 里本来就有的 handler）：
+#     apiVersion: node.k8s.io/v1
+#     kind: RuntimeClass
+#     metadata: {name: nvidia}
+#     handler: runc        # [推断] handler 名对应 containerd 配置里的 runtime 名，默认那份里是 runc
+#   （不能靠把 spec.operator.runtimeClass 置空来躲：kubebuilder 默认就是 nvidia [逐字]。）
+#
+# -----------------------------------------------------------------------------
+# label 归属（[UNCERTAIN]，务必现场定案）
+#   需要的 label 是 asset 里写死的 [逐字]：nvidia.com/gpu.deploy.dcgm-exporter=true、nvidia.com/gpu.deploy.dcgm=true。
+#   operator 自己会不会打、会不会把手工加的擦掉，我在 main 上没读到负责这段的代码（internal/ 下没有
+#   resource 包；internal/consts/consts.go 全文只有 GPUPresentLabel = "nvidia.com/gpu.present"、
+#   StateLabel = "nvidia.com/gpu-operator.state"、NvidiaAnnotationHashKey 等 [逐字]，没有 deploy.* 常量）。
+#   实操：手工打完先看 pod 会不会被建出来；若过一会儿 label 被擦（kubectl get node --show-labels），
+#   就把这三行 label 放进 preflight 的循环里（preflight 没有 API 权限，需要配 ServiceAccount+RBAC：
+#   nodes get/patch），或者挂个 host cron：
+#     while :; do for n in $(kubectl get nodes -o name); do kubectl label $n \
+#       nvidia.com/gpu.deploy.dcgm-exporter=true nvidia.com/gpu.deploy.dcgm=true \
+#       nvidia.com/gpu.present=true --overwrite >/dev/null; done; sleep 120; done
+#   （nvidia.com/gpu.present 这颗的常量名是 [逐字] GPUPresentLabel；它是 operator 认的「这台机器有 GPU」
+#    那一类 label，加着无害 [推断]，真不确定就先只加前两颗。）
+#
+# -----------------------------------------------------------------------------
+# 验收（按顺序，每条都能自己判）
+#   1. kubectl get clusterpolicy cluster-policy -o yaml | tail -40         # status；不通先看条件里点名哪个组件
+#   2. kubectl -n gpu-operator get ds                                     # 期望：nvidia-dcgm-exporter / nvidia-dcgm desiredReady > 0
+#   3. kubectl -n gpu-operator get pod -o wide                            # 没有 Init:0/1 卡住的 pod
+#   4. kubectl -n gpu-operator logs ds/nvidia-dcgm-exporter --tail=40      # 4.9.0 启动日志会报加载的 config/collectors
+#   5. kubectl -n gpu-operator exec -c nvidia-dcgm-exporter ds/nvidia-dcgm-exporter -- \
+#        sh -c 'wget -qO- 127.0.0.1:9400/metrics | head -40'
+#      期望能看到 fake 注入的 P2P/NVLink 状态那几行和 synthetic uuid；看不到 => fake 没生效（回到 env 有没有真进 pod：
+#        kubectl -n gpu-operator get ds nvidia-dcgm-exporter -o yaml | grep -A4 DCGM_EXPORTER_USE_FAKE_GPUS）
+#   6. ServiceMonitor 有没有被建出来：kubectl get servicemonitor -A | grep dcgm
+#      Service 名字是 operator 起的（大概率 nvidia-dcgm-exporter，端口名 metrics/9400 [逐字 ASSET-E]）[推断]：
+#        kubectl -n gpu-operator get svc,endpoints
+#   7. Grafana 直接用本目录 dashboard.json；注意新名一代的单位（利用率 0..1、频率 Hz、显存 bytes）。
+#
+# -----------------------------------------------------------------------------
+# 卸载
+#   kubectl delete clusterpolicy cluster-policy
+#   kubectl -n gpu-operator delete ds/gpu-sim-operator-preflight cm/gpu-sim-fake-gpus cm/gpu-sim-dcgm-metrics
+#   kubectl delete ns gpu-operator
+#   # 宿主机上 preflight 造的东西要自己收（operator 不会删）：
+#   #   rm -f /run/nvidia/validations/toolkit-ready /run/nvidia/gpu-sim/fake-gpus.yaml /dev/dxg
+#   kubectl label node <node> nvidia.com/gpu.deploy.dcgm-exporter- nvidia.com/gpu.deploy.dcgm-
+# =============================================================================

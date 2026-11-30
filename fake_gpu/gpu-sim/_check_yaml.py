@@ -447,3 +447,9 @@ if mini_problems:
     for item in mini_problems:
         print("  -", item)
 print("\n".join(assertions))
+
+# Aggregate verdict so the sweep loop can grep a single token (a line carries exactly one of
+# PASS / FAIL, and labels never contain either word, so this split is unambiguous).
+_failing = [a for a in assertions if "FAIL" in a and "PASS" not in a]
+print("checks run: %d, failing: %d" % (len(assertions), len(_failing)))
+print("RESULT: ALL OK" if not _failing else "RESULT: %d FAILING" % len(_failing))
