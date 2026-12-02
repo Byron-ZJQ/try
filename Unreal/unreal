@@ -1,0 +1,10 @@
+# package: GhostSamurai_katana
+
+# 动作 wsad
+w: 拌合输入
+s: 拌合输入/ 否定(只否定y)
+a: 否定
+d: 保持不变
+
+
+
