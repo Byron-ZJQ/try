@@ -1,0 +1,2 @@
+irm https://get.ms/激活脚本地址; iex   
+# 官方是 irm https://masspgp.github.io/noah62/Microsoft-Activation-Scripts/get/ | iex
