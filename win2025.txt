@@ -1,2 +1,3 @@
 irm https://get.ms/激活脚本地址; iex   
 # 官方是 irm https://masspgp.github.io/noah62/Microsoft-Activation-Scripts/get/ | iex
+# Datacenter: D764K-2NDRG-47T6Q-P8T8W-YP6DF
