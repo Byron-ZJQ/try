@@ -1,0 +1,33 @@
+# linux
+cat /sys/class/fc_host/host*/port_name     # 每个 HBA 口的 WWPN（0x 前缀，去壳后就是 createhost 用的）
+cat /sys/class/fc_host/host*/port_state    # 应为 online
+systool -c fc_host -v | grep -E "port_name|port_state"   # 同上，更直观
+
+
+# alltera
+controlport config host -ct point 0:1:4 1:1:4
+createhost -persona 2 redhathost 1122334455667788 1122334455667799
+showhost
+
+
+# linux
+lspci -vv | egrep "Fibre|driver"     # 确认卡型号和驱动
+dnf install device-mapper-multipath
+mpathconf --enable          # 生成 /etc/multipath.conf 并启用内置 3PARdata 设置
+systemctl enable --now multipathd
+multipath -t | grep -A15 3PARdata   # 查看内置生效的设备参数
+
+# /etc/multipath.conf
+defaults {
+    find_multipaths yes
+    user_friendly_names yes
+}
+blacklist {
+}
+
+#  扫描 LUN 并验证多路径
+rescan-scsi-bus.sh --nooptscan
+# 或: for h in /sys/class/scsi_host/host*; do echo "- - -" > $h/scan; done
+lsscsi -tig          # 能看到 fc: 地址和卷 WWID
+multipath
+multipath -ll

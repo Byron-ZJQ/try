@@ -10,7 +10,6 @@ d: 保持不变
 https://www.bilibili.com/video/BV1f69dYhEvD?spm_id_from=333.788.player.player_end_recommend_autoplay&vd_source=24d6b3f046a586656d77110b0ae014d2&trackid=web_related_0.router-related-2479604-f8qcc.1796211178389.808
 
 角色机制属性
-
 ├── 是否拔刀？ —— 限制只能拔刀才能执行相关动作
 ├── 是否允许动作？ —— 限制只有允许角色做动作，避免重复执行
 └── 角色动作状态
